@@ -52,6 +52,7 @@ jobs:
           TG_BANK_ID: ${{ secrets.TG_BANK_ID }}
         run: |
           ffmpeg -v error -f lavfi -i "testsrc2=size=640x360:rate=30" -t 5 -c:v libx264 -b:v 500k -pix_fmt yuv420p small.mp4
+          python3 -m pip install -q telethon
           OUT=$(python3 studio/longform/tg_upload.py small.mp4 "Test post (deleted at once)." --to "$TG_BANK_ID")
           MID=$(echo "$OUT" | awk '/message_id/ {print $2}')
           echo "channel post: ${MID:+sent}"
