@@ -37,6 +37,25 @@ def heat_hint(m):
         f"{c.hms(h['start_time'])}-{c.hms(h['end_time'])} ({h['value']:.2f})" for h in sorted(top, key=lambda h: h["start_time"]))
 
 
+def rough_words(vid):
+    """No YouTube captions (YouTube skips them on very long streams, e.g. an all-night vigil): a rough transcript of our
+    own from the audio, with a small fast Whisper. Good enough to find moments; the clip job re-hears its section with
+    the big model. Words get times spread evenly inside each Whisper segment."""
+    out = os.path.join(WORK, "audio.m4a")
+    rc, _, err = c.ytdlp(["-f", "bestaudio[ext=m4a][format_note*=original]/140/bestaudio[ext=m4a]/bestaudio", "-o", out, "--", vid], timeout=2400)
+    if not os.path.exists(out):
+        raise RuntimeError("audio download failed: " + err.strip()[-300:])
+    from faster_whisper import WhisperModel
+    model = WhisperModel("small.en", device="cpu", compute_type="int8", cpu_threads=os.cpu_count() or 4)
+    segs, _ = model.transcribe(out, language="en", beam_size=1, vad_filter=True, condition_on_previous_text=False)
+    words = []
+    for s in segs:
+        ws = s.text.split()
+        for i, w in enumerate(ws):
+            words.append((s.start + (s.end - s.start) * i / max(1, len(ws)), w))
+    return words
+
+
 def check_props(words, lo, hi):
     def check(ans):
         bad = []
@@ -68,10 +87,17 @@ def main():
         cap = c.captions(vid, WORK)
     info = {"title": m.get("title"), "channel": m.get("channel"), "channel_id": m.get("channel_id"), "duration": m.get("duration"),
             "views": m.get("view_count"), "upload_date": m.get("upload_date"), "live_status": m.get("live_status")}
-    if not cap:
-        c.report("no_captions", info=info, reason="YouTube has no captions for this video yet")
+    if not cap and m.get("live_status") in ("is_live", "is_upcoming", "post_live"):
+        c.report("no_captions", info=info, reason="still live: listen instead")
         return
-    words = c.caption_words(cap, keep_marks=True)
+    if cap:
+        words = c.caption_words(cap, keep_marks=True)
+    else:
+        with c.Step("own transcript (no captions)"):
+            words = rough_words(vid)
+        if len(words) < 200:
+            c.report("no_captions", info=info, reason=f"no captions and only {len(words)} words heard")
+            return
     plain = [(t, w) for t, w in words if not w.startswith("[")]
     dur = float(m.get("duration") or plain[-1][0])
     system = c.scrub(c.prompt("propose")).replace("{rules}", c.scrub(c.playbook_file("rules/house.md", "")))

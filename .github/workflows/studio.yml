@@ -31,7 +31,7 @@ env:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ inputs.kind == 'listen' && 355 || inputs.kind == 'make' && 120 || 40 }}
+    timeout-minutes: ${{ inputs.kind == 'listen' && 355 || (inputs.kind == 'make' || inputs.kind == 'propose') && 150 || 40 }}
     steps:
       - name: Start clock
         run: echo "T0=$(date +%s)" >> "$GITHUB_ENV"
@@ -75,11 +75,11 @@ jobs:
           echo "cpus $(nproc), ram $(free -g | awk '/Mem/{print $2}') GB, $(ffmpeg -version | head -1 | cut -d' ' -f1-3)"
 
       - name: Whisper model cache
-        if: inputs.kind == 'make' || inputs.kind == 'listen'
+        if: inputs.kind == 'make' || inputs.kind == 'listen' || inputs.kind == 'propose'
         uses: actions/cache@v4
         with:
           path: ~/.cache/huggingface
-          key: whisper-large-v3-turbo-v1
+          key: whisper-models-v1-${{ inputs.kind }}
 
       - name: YouTube login
         env: { YT_COOKIES: "${{ secrets.YT_COOKIES }}" }
