@@ -12,7 +12,6 @@ text = ("so the man of god opened to habba cook chapter two and said write the v
 words = [{"text": w, "start": i * 0.4, "end": i * 0.4 + 0.3} for i, w in enumerate(text.split())]
 fixed, n = lj.proofread(words, "Habakkuk, Pastor Bolaji")
 print("changes:", n)
-for a, b in zip(words, fixed):
-    if a["text"] != b["text"]:
-        print(" ", a["text"], "->", b["text"])
+print("before:", " ".join(w["text"] for w in words[:22]))
+print("after: ", " ".join(w["text"] for w in fixed[:20]))
 sys.exit(0 if n >= 1 else 1)

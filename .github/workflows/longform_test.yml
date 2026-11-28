@@ -3,6 +3,10 @@
 name: longform-test
 on:
   workflow_dispatch:
+    inputs:
+      only:
+        description: "covers = only the covers and the prayer visual (4 minutes); empty = everything (30 minutes)"
+        default: ""
 
 permissions:
   contents: read
@@ -44,12 +48,14 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/td"
           gh release download lftestdata -p lftd.tar -D "$RUNNER_TEMP" --repo "$GITHUB_REPOSITORY"
+          gh release download lftestdata -p photo.jpg -p visual_frame.png -D "$RUNNER_TEMP/td" --repo "$GITHUB_REPOSITORY"
           tar -xf "$RUNNER_TEMP/lftd.tar" -C "$RUNNER_TEMP/td"
           du -sh "$RUNNER_TEMP/td"
       - name: Long-form + covers test
         env:
           HF_HUB_DISABLE_TELEMETRY: "1"
           DO_NOT_TRACK: "1"
+          LF_ONLY: ${{ inputs.only }}
         run: python studio/longform/lf_test.py "$RUNNER_TEMP/td" out
       - name: Keep the results (private repo only)
         if: always()

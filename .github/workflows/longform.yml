@@ -70,6 +70,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/td"
           gh release download lftestdata -p lftd.tar -D "$RUNNER_TEMP" --repo "$GITHUB_REPOSITORY"
+          gh release download lftestdata -p photo.jpg -D "$RUNNER_TEMP/td" --repo "$GITHUB_REPOSITORY"
           tar -xf "$RUNNER_TEMP/lftd.tar" -C "$RUNNER_TEMP/td"
           python - <<'PY'
           import json, os
@@ -77,7 +78,7 @@ jobs:
           e = json.load(open(td + "/sermon/longform.json"))["private_relationship"]
           src = e.pop("source")
           json.dump({"kind": "longform", "name": "private_relationship", "source": {"file": td + "/sermon/work/sections/sec_2250.mp4"},
-                     "spec": e, "thumb": {"face_s": 30, "inset_s": 300, "text": "Does He *Love* You?|~Watch before you say yes", "delogo": [30, 30, 340, 150]}},
+                     "spec": e, "thumb": {"face_s": 30, "inset_s": 300, "text": "Does He *Love* You?|~Watch before you say yes", "delogo": [30, 30, 340, 150], "photo": td + "/photo.jpg"}},
                     open(os.environ["RUNNER_TEMP"] + "/job.json", "w"))
           PY
           echo "JOB_FILE=$RUNNER_TEMP/job.json" >> "$GITHUB_ENV"

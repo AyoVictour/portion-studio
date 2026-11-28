@@ -70,8 +70,10 @@ def main(td, out):
     final = os.path.join(sermon, "work", f"{NAME}.lf.final.json")
     final_backup = open(final, "rb").read()
 
-    run("long-form: cut", [py, lg, "cut", sermon, NAME])
-    run("long-form: Whisper on the cut", [py, lg, "words", sermon, NAME], env={**os.environ, "HF_HUB_DISABLE_TELEMETRY": "1"})
+    only = os.environ.get("LF_ONLY", "")           # "covers" = skip the long stages (cut, Whisper, render) and test the covers and the visual only
+    if not only:
+        run("long-form: cut", [py, lg, "cut", sermon, NAME])
+        run("long-form: Whisper on the cut", [py, lg, "words", sermon, NAME], env={**os.environ, "HF_HUB_DISABLE_TELEMETRY": "1"})
     # the render uses the laptop's proofread words, so the comparison is picture for picture
     pass2 = os.path.join(sermon, "work", f"{NAME}.lf.pass2.json")
     if os.path.exists(pass2):
@@ -79,7 +81,8 @@ def main(td, out):
         b = [w["text"].lower().strip(".,?!:;\"'") for w in json.loads(final_backup)["words"]]
         REPORT["checks"]["whisper_vs_laptop_final_words"] = round(difflib.SequenceMatcher(None, a, b, autojunk=False).ratio(), 4)
     open(final, "wb").write(final_backup)
-    run("long-form: render", [py, lg, "render", sermon, NAME])
+    if not only:
+        run("long-form: render", [py, lg, "render", sermon, NAME])
 
     mp4 = os.path.join(clips, f"{NAME}_longform.mp4")
     if os.path.exists(mp4):
@@ -107,6 +110,8 @@ def main(td, out):
 
     # covers: three thumbnails from the section
     env = {**os.environ, "THUMB_DELOGO": "30,30,340,150"}
+    if os.path.exists(os.path.join(td, "photo.jpg")):
+        env["THUMB_PHOTO"] = os.path.join(td, "photo.jpg")
     src = os.path.join(sermon, "work", "sections", "sec_2250.mp4")
     prefix = os.path.join(out, "cover_test")
     if run("covers: thumbnail.py (3 layouts)", [py, os.path.join(TOOLS, "thumbnail.py"), src, "30", "300", "Does He *Love* You?|~Watch before you say yes", prefix], env=env):
@@ -120,7 +125,7 @@ def main(td, out):
     os.makedirs(os.path.join(proj, "out"), exist_ok=True)
     os.makedirs(os.path.join(proj, "work"), exist_ok=True)
     if run("prayer visual: longform_visual.py (40 s loop + mux + thumbnail)",
-           [py, os.path.join(TOOLS, "longform_visual.py"), proj, os.path.join(vis, "f_11.png"), os.path.join(vis, "mix48.wav"), "30 MINUTES PRAYER SONG", "test_visual"]):
+           [py, os.path.join(TOOLS, "longform_visual.py"), proj, (os.path.join(td, "visual_frame.png") if os.path.exists(os.path.join(td, "visual_frame.png")) else os.path.join(vis, "f_11.png")), os.path.join(vis, "mix48.wav"), "30 MINUTES PRAYER SONG", "test_visual"]):
         poster, thumb = os.path.join(proj, "out", "test_visual_poster.png"), os.path.join(proj, "out", "test_visual_thumbnail.jpg")
         v = os.path.join(proj, "out", "test_visual.mp4")
         REPORT["checks"]["visual_video"] = {"duration_s": probe(v), "size_mb": round(os.path.getsize(v) / 1e6, 1), "px": probe(v, "stream=width,height").replace("\n", " ")}

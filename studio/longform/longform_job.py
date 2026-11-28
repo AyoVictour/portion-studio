@@ -7,7 +7,8 @@ the bot (GET {WORKER_URL}/runner/job/{id}, the same protocol as studio.yml) or, 
    "source": {"video_id": "abc123", "start": 2250, "end": 3000}        # or {"file": "<path to a ready section>"} in tests
    "spec": { ...longform.json entry without "source": hook, ranges, title, label, label_small, cold_open_label, chapters,
              prompts, delogo, blessing, vocabulary, keep... },        # section seconds, written by the cut-plan step
-   "thumb": {"face_s": 30, "inset_s": 300, "text": "Line one|Line *two*", "stack": null, "delogo": [x, y, w, h]},
+   "thumb": {"face_s": 30, "inset_s": 300, "text": "Line one|Line *two*", "stack": null, "delogo": [x, y, w, h],
+                       "photo": "<path or https URL of a sharp official photo of the speaker>"},
    "final_words": "<path>"}                                           # tests only: proofread words to use instead of Sonnet's
 
 Steps (each timed): section -> cut -> Whisper on the cut -> proofread (Sonnet, one narrow question per chunk, checked in code)
@@ -97,6 +98,19 @@ def sh(cmd, **kw):
 
 # ---------- proofread ----------
 
+def json_list(text):
+    """The first JSON list in an answer, wherever it sits (the model may add a sentence before or after it)."""
+    dec = json.JSONDecoder()
+    for m in re.finditer(r"\[", text):
+        try:
+            val, _ = dec.raw_decode(text[m.start():])
+        except ValueError:
+            continue
+        if isinstance(val, list):
+            return val
+    raise ValueError("no JSON list in the answer")
+
+
 def proofread(words, vocab, chunk=450):
     """Sonnet reads the Whisper words in chunks and returns only the words that are clearly wrong (names, scripture, mishearings).
     Code checks: indices exist, a word becomes one token of at most 24 characters (or nothing), no more than 8% of a chunk changes."""
@@ -111,11 +125,15 @@ def proofread(words, vocab, chunk=450):
              "Fix mis-heard names, scripture book names, and plain mishearings. Keep the speaker's own grammar, dialect and Pidgin as spoken: do not "
              "polish. Each correction replaces one numbered word. A name heard as several words: put the whole name on "
              "the first word and give the other words an empty text (\"\"). If nothing is clearly wrong, return [].\n\n" + text)
-        try:
-            ans = claude(q, model="sonnet", max_turns=1, timeout=300)
-            fixes = json.loads(re.search(r"\[.*\]", ans, re.S).group(0))
-        except Exception as e:  # noqa: BLE001
-            log(f"proofread chunk {a // chunk + 1}: skipped ({type(e).__name__}: {str(e)[:140]})")
+        fixes = None
+        for attempt in range(3):                                     # a busy plan answers "refused": wait and ask again
+            try:
+                fixes = json_list(claude(q, model="sonnet", max_turns=1, timeout=300))
+                break
+            except Exception as e:  # noqa: BLE001
+                log(f"proofread chunk {a // chunk + 1}: try {attempt + 1} failed ({type(e).__name__}: {str(e)[:100]})")
+                time.sleep(20 * (attempt + 1))
+        if fixes is None:
             continue
         ok = [f for f in fixes if isinstance(f, dict) and isinstance(f.get("i"), int) and a <= f["i"] < a + len(part)
               and isinstance(f.get("text"), str) and len(f["text"]) <= 24 and " " not in f["text"].strip()]
@@ -193,6 +211,14 @@ def main():
             env = dict(os.environ)
             if t.get("delogo"):
                 env["THUMB_DELOGO"] = ",".join(str(int(v)) for v in t["delogo"])
+            if t.get("photo"):                                          # a sharp official photo of the speaker: the cut-out comes from it
+                ph = t["photo"]
+                if ph.startswith("http"):
+                    local = os.path.join(work, "speaker.jpg")
+                    req = urllib.request.Request(ph, headers={"User-Agent": UA})
+                    open(local, "wb").write(urllib.request.urlopen(req, timeout=60).read())
+                    ph = local
+                env["THUMB_PHOTO"] = ph
             cmd = [py, os.path.join(TOOLS, "thumbnail.py"), sec, str(t["face_s"]), str(t["inset_s"]), t["text"], os.path.join(sermon, "clips", name)]
             if t.get("stack"):
                 cmd.append(t["stack"])
