@@ -1,0 +1,23 @@
+# Check (3 minutes) that a review copy near Telegram's 50 MB bot limit reaches the chat: a synthetic test video, no real content.
+name: longform-delivery-check
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: studio/jobs
+      - name: Make a 45 MB test video
+        run: |
+          ffmpeg -v error -f lavfi -i "testsrc2=size=854x480:rate=30" -f lavfi -i "sine=frequency=440" -t 100 -c:v libx264 -b:v 3600k -c:a aac -b:a 64k -movflags +faststart test.mp4
+          ls -l test.mp4 | awk '{print $5/1e6 " MB"}'
+      - name: Send
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        run: python3 -c "import sys; sys.path.insert(0,'studio/jobs'); import common; sys.exit(0 if common.telegram('', file_path='test.mp4', caption='Test of the long-form delivery (a synthetic video). Ignore.') else 1)"
