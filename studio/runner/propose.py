@@ -61,6 +61,7 @@ def check_props(words, lo, hi):
 
 def main():
     pay = c.job()
+    c.report("progress", note="started")
     vid, n = pay["video"], int(pay.get("n", 6))
     with c.Step("youtube"):
         m = c.meta(vid)

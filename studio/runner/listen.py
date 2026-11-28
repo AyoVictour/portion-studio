@@ -172,6 +172,7 @@ def loud_peaks(wav, t0, n=6):
 
 def main():
     pay = c.job()
+    c.report("progress", note="started")
     vid = pay["video"]
     lv = Live(vid)
     t_start = time.time()

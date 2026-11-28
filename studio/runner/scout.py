@@ -75,6 +75,7 @@ def scan(ch, videos, since_h, seen):
 
 def main():
     pay = c.job()
+    c.report("progress", note="started")
     chans = (c.playbook_file("channels.json", {}) or {}).get("channels", [])
     seen = set(pay.get("seen") or [])
     lives, uploads, events, errs = [], [], [], []
