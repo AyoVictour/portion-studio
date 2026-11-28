@@ -8,7 +8,10 @@ os.environ.setdefault("JOB_FILE", "unused")
 import longform_job as lj  # noqa: E402
 
 text = ("so the man of god opened to habba cook chapter two and said write the vision and make it plain pastor bola gee told us that "
-        "who no know road no go ask and the lord is my shepherd I shall not want he maketh me to lie down in green pastures")
+        "who no know road no go ask and the lord is my shepherd I shall not want he maketh me to lie down in green pastures "
+        "he leadeth me beside the still waters he restoreth my soul he leadeth me in the paths of righteousness for his name's sake "
+        "yea though I walk through the valley of the shadow of death I will fear no evil for thou art with me thy rod and thy staff "
+        "they comfort me thou preparest a table before me in the presence of mine enemies thou anointest my head with oil my cup runneth over")
 words = [{"text": w, "start": i * 0.4, "end": i * 0.4 + 0.3} for i, w in enumerate(text.split())]
 fixed, n = lj.proofread(words, "Habakkuk, Pastor Bolaji")
 print("changes:", n)

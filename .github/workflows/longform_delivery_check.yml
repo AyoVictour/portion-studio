@@ -14,6 +14,7 @@ jobs:
           sparse-checkout: studio/jobs
       - name: Make a 45 MB test video
         run: |
+          sudo apt-get -qq update && sudo apt-get -qq install -y --no-install-recommends ffmpeg > /dev/null
           ffmpeg -v error -f lavfi -i "testsrc2=size=854x480:rate=30" -f lavfi -i "sine=frequency=440" -t 100 -c:v libx264 -b:v 3600k -c:a aac -b:a 64k -movflags +faststart test.mp4
           ls -l test.mp4 | awk '{print $5/1e6 " MB"}'
       - name: Send
