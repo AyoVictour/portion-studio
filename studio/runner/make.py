@@ -1,8 +1,8 @@
-"""Make one clip in the cloud (job kind "make"), from a picked moment to the finished file in Victor's Telegram.
+"""Make one clip in the cloud (job kind "make"), from a picked moment to the finished file in the editor's Telegram.
 
 Payload: {"clip": <bot clip id>, "video": "<id>", "moment": {start_s, end_s, hook_quote, hook_s, headline, why, format},
           "live": null | {"seg": 2.0, "sq_from": n, "sq_to": m}, "preacher": {...}, "rules": [...], "examples": [...],
-          "note": null | "<Victor's note>", "prev": null | {previous plan}}
+          "note": null | "<the editor's note>", "prev": null | {previous plan}}
 Steps (each timed): section (VOD sections or live pieces) -> Whisper -> cut plan (Sonnet, one narrow question, checked in
 code) -> edges snapped into silence (code, from the sound) -> pm_clip cut + words -> proofread (Whisper vs YouTube,
 Sonnet settles each disagreement) -> framing (pm_clip's tracker + wide shots shown whole) -> pm_clip render -> checks

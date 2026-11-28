@@ -34,7 +34,7 @@ def log(msg):
 
 
 class Step:
-    """with Step("whisper"): ...  times the block and records it (shown to Victor in the details line)."""
+    """with Step("whisper"): ...  times the block and records it (shown to the editor in the details line)."""
 
     def __init__(self, name):
         self.name = name
@@ -107,7 +107,7 @@ def guarded(main):
         sys.exit(1)
 
 
-# ---------- Telegram (files go straight from here to Victor's chat: never stored as run artifacts) ----------
+# ---------- Telegram (files go straight from here to the editor's chat: never stored as run artifacts) ----------
 
 def tg(method, files=None, **params):
     import requests
@@ -251,7 +251,7 @@ def quote_score(words, quote, around=None, window=150):
     return round(best, 3)
 
 
-# ---------- the brain: Sonnet on Victor's own plan, only through the Claude Code CLI ----------
+# ---------- the brain: Sonnet on the editor's own plan, only through the Claude Code CLI ----------
 
 LIMIT = re.compile(r"usage limit|limit reached|rate.?limit|out of (extra )?usage|5-hour limit|weekly limit", re.I)
 

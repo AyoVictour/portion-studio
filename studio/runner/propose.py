@@ -6,7 +6,7 @@ Payload: {"video": "<id>", "n": 6, "skip": [[start, end], ...] (already clipped)
 3. A separate judge scores every candidate against the rubric and keeps the best n. Proposer and judge never see
    each other's reasoning.
 4. Code checks every answer: quotes really in the captions near their time (made-up quotes are dropped), lengths,
-   not already clipped. The bot gets the proposals and shows them to Victor as cards.
+   not already clipped. The bot gets the proposals and shows them to the editor as cards.
 """
 import json
 import os
