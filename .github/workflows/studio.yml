@@ -7,7 +7,7 @@ run-name: "${{ inputs.kind }} ${{ inputs.job }}"
 on:
   workflow_dispatch:
     inputs:
-      kind: { description: "propose | make | listen | scout", required: true }
+      kind: { description: "propose | make | listen | scout | lfplan", required: true }
       job: { description: "the bot's job id", required: true }
 
 permissions:
@@ -90,7 +90,7 @@ jobs:
 
       - name: Run
         run: |
-          case "$KIND" in propose|make|listen|scout) ;; *) echo "unknown kind"; exit 1;; esac
+          case "$KIND" in propose|make|listen|scout|lfplan) ;; *) echo "unknown kind"; exit 1;; esac
           python "studio/runner/$KIND.py"
 
       - name: Tell the bot this job failed
