@@ -177,12 +177,21 @@ def main():
     lv = Live(vid)
     t_start = time.time()
     with c.Step("live address"):
-        for i in range(8):
-            if lv.refresh() and lv.status == "is_live":
+        # a stream that is about to start ("begins in a few moments") is waited for, up to 2 hours, beating the bot
+        ended = 0
+        while time.time() - t_start < 7200:
+            got = lv.refresh()
+            if got and lv.status == "is_live":
                 break
-            if lv.status in ("was_live", "post_live", "not_live") and i >= 1:
-                break
-            time.sleep(30)
+            if lv.status in ("was_live", "post_live", "not_live"):
+                ended += 1
+                if ended >= 2:
+                    break
+            ans = c.api("/runner/beat", {"video": vid, "job": c.JOB, "info": {"title": lv.title, "channel": lv.channel}, "waiting": True})
+            if ans.get("stop"):
+                c.report("listen_end", reason="stopped")
+                return
+            time.sleep(45)
     if lv.status != "is_live":
         c.report("listen_end", reason="not_live", status=lv.status)
         return
