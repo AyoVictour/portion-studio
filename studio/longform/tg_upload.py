@@ -23,7 +23,8 @@ async def send(path, caption, to=None):
     secs = int(float(info[1].split(",")[-1])) if len(info) > 1 else 0
     thumb = path + ".jpg"
     subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", "60", "-i", path, "-frames:v", "1", "-vf", "scale=320:-2", thumb])
-    client = TelegramClient(StringSession(), int(os.environ["TG_API_ID"]), os.environ["TG_API_HASH"], receive_updates=False)
+    clean = lambda v: v.replace("﻿", "").strip()               # a saved key may carry an invisible marker or a newline
+    client = TelegramClient(StringSession(), int(clean(os.environ["TG_API_ID"])), clean(os.environ["TG_API_HASH"]), receive_updates=False)
     await client.start(bot_token=os.environ["TG_BOT_TOKEN"])
     try:
         to = int(to or os.environ["TG_CHAT_ID"])
