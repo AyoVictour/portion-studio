@@ -1,8 +1,8 @@
-"""YouTube thumbnails, 1280x720 (Victor 2026-10-15: "our thumbnail should be better" than StayOn / BuildYourSpiritTv).
+"""YouTube thumbnails, 1280x720 (the editor 2026-10-15: "our thumbnail should be better" than StayOn / BuildYourSpiritTv).
 
 Their look: crowded red/yellow collages. Ours: one big sharp, emotional speaker cut-out with a white and gold edge,
 2-3 punchy lines (one key word in gold, heavy outline), a small inset of the key moment with an arrow, our logo.
-Three layouts per video for Victor to pick. No em dashes.
+Three layouts per video for the editor to pick. No em dashes.
 
   python projects/portion_media/tools/thumbnail.py '<video>' <face_s> <inset_s> "Line one|Line *two*" <out_prefix>
   (*word* = gold)
@@ -48,7 +48,7 @@ def cutout(img, face):
     x0, x1 = max(0, cx - int(2.2 * w)), min(img.shape[1], cx + int(2.2 * w))
     y0, y1 = max(0, y - int(1.0 * h)), min(img.shape[0], y + int(4.2 * h))
     crop = Image.fromarray(cv2.cvtColor(img[y0:y1, x0:x1], cv2.COLOR_BGR2RGB))
-    sess = new_session(os.environ.get("REMBG_MODEL", "u2netp"))   # 5 MB on Victor's data; "u2net_human_seg" (176 MB) is sharper
+    sess = new_session(os.environ.get("REMBG_MODEL", "u2netp"))   # 5 MB on the editor's data; "u2net_human_seg" (176 MB) is sharper
     cut = remove(crop, session=sess).convert("RGBA")
     a = np.array(cut.getchannel("A"))
     n, lab, stats, _ = cv2.connectedComponentsWithStats((a > 60).astype(np.uint8), 8)
@@ -155,7 +155,7 @@ def build(video, face_t, inset_t, text, out_prefix, stack=None, box=None):
     img, ins = frame(video, face_t), frame(video, inset_t)
     if box:
         img, ins = delogo(img, box), delogo(ins, box)
-    photo = os.environ.get("THUMB_PHOTO")      # Victor 2026-10-15: always a sharp official photo of the preacher
+    photo = os.environ.get("THUMB_PHOTO")      # the editor 2026-10-15: always a sharp official photo of the preacher
     scene = img
     if photo:
         img = cv2.imread(photo)

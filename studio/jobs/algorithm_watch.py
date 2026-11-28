@@ -1,11 +1,11 @@
-"""Weekly algorithm watch, cloud version (Mondays, 5 AM WAT): Sonnet on Victor's plan, with web search and page reading.
+"""Weekly algorithm watch, cloud version (Mondays, 5 AM WAT): Sonnet on the editor's plan, with web search and page reading.
 
   python studio/jobs/algorithm_watch.py [--no-send]
 
 Reads from the data repo (DATA_DIR/algorithm_watch/): the newest dated brief (to say what is NEW since then), sources.md (the
 official pages to re-check), and platform_specs.json (DATA_DIR/platform_specs.json). Writes algorithm_watch/YYYY-MM-DD.md.
 If the brief reports a spec change confirmed by an official source, a second narrow call proposes the updated specs file,
-saved as platform_specs.proposed.json for review: nothing edits the specs the renderer reads. The brief is sent to Telegram.
+saved as algorithm_watch/platform_specs.proposed.json in the data repo for review: nothing edits the specs the renderer reads. The brief is sent to Telegram.
 """
 import glob
 import json
@@ -88,7 +88,7 @@ def main():
     prev_date = os.path.basename(prev_path)[:10] if prev_path else "none"
     src_path = os.path.join(folder, "sources.md")
     sources = open(src_path, encoding="utf-8").read() if os.path.exists(src_path) else "(no list: use the platforms' official blogs and help pages)"
-    specs_file = os.path.join(os.path.dirname(folder), "platform_specs.json")
+    specs_file = os.environ.get("SPECS_FILE") or os.path.join(os.path.dirname(folder), "platform_specs.json")
     specs_now = open(specs_file, encoding="utf-8").read() if os.path.exists(specs_file) else "(not available)"
     prompt = BRIEF_PROMPT.format(specs=specs_now[:20000], today=today, today_long=now.strftime("%-d %b %Y") if os.name != "nt" else now.strftime("%d %b %Y"),
                                  prev_date=prev_date, sources=sources, prev=prev[:14000])
@@ -106,7 +106,7 @@ def main():
     log("watch: brief saved,", len(brief), "characters")
 
     proposed = False
-    specs_path = os.path.join(os.path.dirname(folder), "platform_specs.json")
+    specs_path = specs_file
     spec_section = brief.split("## Spec changes", 1)[1].strip().lower()
     if os.path.exists(specs_path) and spec_section and not spec_section.startswith("none") and "http" in spec_section:
         specs = open(specs_path, encoding="utf-8").read()
@@ -118,12 +118,12 @@ def main():
                 if keys_of(new) != keys_of(old):       # code check: same shape, only values may differ
                     log("watch: proposed specs changed the file's shape, dropped")
                 else:
-                    open(os.path.join(os.path.dirname(folder), "platform_specs.proposed.json"), "w", encoding="utf-8").write(json.dumps(new, indent=2) + "\n")
+                    open(os.path.join(folder, "platform_specs.proposed.json"), "w", encoding="utf-8").write(json.dumps(new, indent=2) + "\n")
                     proposed = True
         except Exception as e:
             log("watch: specs step skipped:", str(e)[:120])
 
-    msg = brief[:3500] + ("\n\nA new platform_specs file is proposed (saved in the data repo as platform_specs.proposed.json), not applied." if proposed else "")
+    msg = brief[:3500] + ("\n\nA new platform_specs file is proposed (saved in the data repo as algorithm_watch/platform_specs.proposed.json), not applied." if proposed else "")
     if "--no-send" not in sys.argv:
         telegram(msg)
         bot_job_result("algorithm_watch", {"text": brief[:3500], "specs_proposed": proposed})

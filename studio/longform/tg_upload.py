@@ -1,4 +1,4 @@
-"""Send a big video (up to 2 GB) to Victor's chat as the studio bot, over Telegram's app protocol (the bot service stops at 50 MB).
+"""Send a big video (up to 2 GB) to the editor's chat as the studio bot, over Telegram's app protocol (the bot service stops at 50 MB).
 
   python studio/longform/tg_upload.py <file.mp4> "<caption>"
 

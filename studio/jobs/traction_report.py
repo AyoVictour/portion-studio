@@ -3,7 +3,7 @@
   python studio/jobs/traction_report.py [--no-send] [--no-model]
 
 The numbers and the comparison are computed by code. Sonnet (Claude Code on the plan) only writes the three-line read at
-the end, from the table it is given; if the plan refuses, the report goes out without it. Sent to Victor in Telegram
+the end, from the table it is given; if the plan refuses, the report goes out without it. Sent to the editor in Telegram
 and saved to DATA_DIR/traction/weekly/YYYY-MM-DD.md. Facebook and X are login-walled and not covered.
 """
 import csv

@@ -1,4 +1,4 @@
-"""Animated Like and Subscribe prompts for long-form videos (Victor 2026-10-15: "creatively put the subscription and like
+"""Animated Like and Subscribe prompts for long-form videos (the editor 2026-10-15: "creatively put the subscription and like
 prompts at intelligent points"; "let the subscribe and like be inteligently and creatively animated"; no em dashes).
 
 Each prompt is a short motion piece in the brand palette: a glass pill pops in, a hand pointer taps, the icon reacts
@@ -22,7 +22,7 @@ BRAND = os.path.join(HERE, "..", "brand")
 FONTS = os.path.join(BRAND, "fonts")
 ICONS = os.path.join(HERE, "..", "..", "..", "core", "assets", "fonts", "icons", "MaterialIconsRound-Regular.otf")
 FPS, SS = 30, 2                                   # supersample for smooth edges
-SPEED, SCALE = 0.66, 1.35                         # Victor 2026-10-15: "too fast and too small"
+SPEED, SCALE = 0.66, 1.35                         # the editor 2026-10-15: "too fast and too small"
 YT_RED = (230, 33, 23)                            # only the Subscribe button, before the tap: instant recognition
 HEARTWOOD, GOLD, LINEN, TEAL = (15, 26, 23), (227, 169, 59), (238, 240, 234), (31, 122, 122)
 THUMB, BELL, BELL_ON, CHECK, HAND = 0xe8dc, 0xe7f4, 0xe7f7, 0xe5ca, 0xe913

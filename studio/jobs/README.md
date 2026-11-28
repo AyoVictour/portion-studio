@@ -30,14 +30,14 @@ Payloads:
 - `algorithm_watch`: `{text, specs_proposed: bool}` (already sent to Telegram directly)
 - `longform`: see `studio/longform/README.md`
 
-Until the Worker has `/jobs/result`, Victor still gets the weekly report and the watch in Telegram (direct from the job).
+Until the Worker has `/jobs/result`, the editor still gets the weekly report and the watch in Telegram (direct from the job).
 
 ## Instagram
 GitHub's network gets HTTP 429 from Instagram's public page (tested 28 Nov). Asking again harder is not the answer. The official
-route is the Instagram API with Instagram Login on Victor's own creator account: a long-lived token in the secret `IG_TOKEN`;
+route is the Instagram API with Instagram Login on the editor's own creator account: a long-lived token in the secret `IG_TOKEN`;
 the job then reads `followers_count` and `media_count`, and refreshes the token on every run (kept in the data repo, `traction/.ig_token`).
 Without the token the Instagram row is an error row and the report says "no reading".
 
 ## Not moved
-Facebook / X / TikTok Studio / YouTube Studio numbers (logged-in only): Victor's phone screenshots, as before. YouTube Analytics
+Facebook / X / TikTok Studio / YouTube Studio numbers (logged-in only): the editor's phone screenshots, as before. YouTube Analytics
 (watch hours) was never set up on the laptop either (no OAuth token existed); it needs a one-time Google sign-in, listed in STATE.

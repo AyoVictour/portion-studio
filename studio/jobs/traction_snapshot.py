@@ -24,7 +24,14 @@ import urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import bot_job_result, data_dir, log, now_wat, telegram  # noqa: E402
 
-TIKTOK, INSTAGRAM, YOUTUBE = "portionmedia", "portionmediahq", "@portionmedia"
+# The account names live in the private data repo (traction/accounts.json: {"tiktok": ..., "instagram": ..., "youtube": "@..."}), not in this public code.
+def _accounts():
+    path = os.path.join(data_dir("traction"), "accounts.json")
+    a = json.load(open(path, encoding="utf-8")) if os.path.exists(path) else {}
+    return a.get("tiktok", ""), a.get("instagram", ""), a.get("youtube", "")
+
+
+TIKTOK, INSTAGRAM, YOUTUBE = _accounts()
 ANDROID = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
 GOOGLEBOT = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
 
@@ -44,7 +51,7 @@ def tiktok():
 
 
 def instagram():
-    """Official route first: Instagram API with Instagram Login (Victor's own creator account, a token he creates once).
+    """Official route first: Instagram API with Instagram Login (the editor's own creator account, a token he creates once).
     Without a token, one plain public-page read; GitHub's network is refused by Instagram (HTTP 429, 28 Nov), so that
     read is expected to fail from the cloud and is recorded as such, never retried in a loop."""
     tok = _ig_token()
@@ -94,7 +101,7 @@ def youtube():
         r = subprocess.run([*ytdlp, "--flat-playlist", "-J", f"https://www.youtube.com/{YOUTUBE}/{tab}"],
                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
         if r.returncode:
-            log("youtube", tab, "list failed:", (r.stderr or "").strip().splitlines()[-1][:120] if r.stderr.strip() else "no message")
+            log("youtube", tab, "list failed (exit", r.returncode, ")")
             continue
         d = json.loads(r.stdout)
         out["subscribers"] = out["subscribers"] or d.get("channel_follower_count")
@@ -136,7 +143,7 @@ def main():
     for name, fn in (("tiktok", tiktok), ("instagram", instagram), ("youtube", youtube)):
         t0 = time.time()
         snap[name] = attempt(fn)
-        log(f"{name}: {'ERROR ' + snap[name]['error'][:100] if 'error' in snap[name] else 'ok'} ({time.time() - t0:.0f}s)")
+        log(f"{name}: {'ERROR ' + snap[name]['error'].split(':')[0] + ' ' + (re.findall(r'HTTP Error \d+', snap[name]['error']) or [''])[0] if 'error' in snap[name] else 'ok'} ({time.time() - t0:.0f}s)")
     name = now.strftime("%Y-%m-%d")
     if os.path.exists(os.path.join(out, name + ".json")):          # a second run the same day never overwrites the first
         name = now.strftime("%Y-%m-%d_%H%M")

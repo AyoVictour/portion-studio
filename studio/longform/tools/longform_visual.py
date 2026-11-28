@@ -1,5 +1,5 @@
 """YouTube long-form visual for a prayer track: 1920x1080 poster + a slow seamless "breathing" background loop with
-soft gilt light specks drifting upward and a glow travelling round the portrait ring (Victor 2026-10-04: more life than
+soft gilt light specks drifting upward and a glow travelling round the portrait ring (the editor 2026-10-04: more life than
 a still, still calm for prayer). Every motion completes whole cycles per loop, so the loop repeats with no jump. Muxed with the audio (video loop repeated with -stream_loop, no re-encode), plus a 1280x720 thumbnail.
 
   python projects/portion_media/tools/longform_visual.py <project dir> <frame.png> <audio.wav> <label> <out name>

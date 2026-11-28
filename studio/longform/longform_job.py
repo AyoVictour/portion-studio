@@ -1,4 +1,4 @@
-"""Long-form job: one sermon section -> a finished YouTube long-form video, its chapters and three thumbnails, in Victor's Telegram.
+"""Long-form job: one sermon section -> a finished YouTube long-form video, its chapters and three thumbnails, in the editor's Telegram.
 
 Started by .github/workflows/longform.yml with only a job id (nothing private in the public run list). The payload comes from
 the bot (GET {WORKER_URL}/runner/job/{id}, the same protocol as studio.yml) or, for tests, from the file JOB_FILE:

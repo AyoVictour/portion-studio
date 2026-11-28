@@ -1,6 +1,6 @@
-"""Fast long-form "gist" videos for YouTube (Victor 2026-10-15: be first, value first, better thumbnails; 4-5 a week).
+"""Fast long-form "gist" videos for YouTube (the editor 2026-10-15: be first, value first, better thumbnails; 4-5 a week).
 
-One ffmpeg pass at 1280x720 (the upload size on Victor's hotspot): black-and-white cold open, word-by-word captions,
+One ffmpeg pass at 1280x720 (the upload size on the editor's hotspot): black-and-white cold open, word-by-word captions,
 speaker name, chapter tags, broadcaster logo removed (delogo), animated Like/Subscribe prompts (engage_prompts.py)
 at chosen moments, and a 12 s branded outro laid out for YouTube's end-screen elements, ending on a blessing.
 No em dashes in any on-screen text.
@@ -166,7 +166,7 @@ def outro_frames(folder, still, blessing):
         if len(lines) <= 5:
             break
     lh = int(size * 1.35)
-    # Victor 2026-10-15: "Animate this" + the call to action reworded from "Subscribe. We catch these first."
+    # the editor 2026-10-15: "Animate this" + the call to action reworded from "Subscribe. We catch these first."
     # Motion: the symbol springs in with ripples (its rings, timed to the sonic logo), the wordmark wipes on, the rule
     # draws, the blessing arrives word by word and a light sweeps it, then a red Subscribe pill and a ringing bell.
     import math
@@ -195,7 +195,7 @@ def outro_frames(folder, still, blessing):
     pd.rounded_rectangle((0, 0, pw * 2 - 1, 46 * 2 - 1), radius=46, fill=ep.YT_RED + (255,))
     pd.text((pw, 46), "SUBSCRIBE", font=font("Figtree-Black.ttf", 48), fill=(255, 255, 255, 255), anchor="mm")
     pill = pill.resize((pw, 46), Image.LANCZOS)
-    rest = "so you never miss a moment like this."      # not "message": we post testimonies, Q&A and gist too (Victor 2026-10-15)
+    rest = "so you never miss a moment like this."      # not "message": we post testimonies, Q&A and gist too (the editor 2026-10-15)
     rest_w = cta_f.getlength(rest)
     bell = ep.icon(ep.BELL_ON, 30, GOLD)
     bell = bell.resize((bell.width // ep.SS, bell.height // ep.SS), Image.LANCZOS)

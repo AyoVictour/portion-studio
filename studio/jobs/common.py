@@ -4,9 +4,9 @@ Everything here is plain standard library, so a job starts in seconds.
 
 Environment (all optional; a missing one only switches that feature off):
   DATA_DIR            checkout of the private data repo; jobs write under DATA_DIR/traction, DATA_DIR/algorithm_watch ...
-  TG_BOT_TOKEN, TG_CHAT_ID  the studio bot's token and Victor's chat (same names as studio.yml; TELEGRAM_* also accepted)
+  TG_BOT_TOKEN, TG_CHAT_ID  the studio bot's token and the editor's chat (same names as studio.yml; TELEGRAM_* also accepted)
   WORKER_URL, RUNNER_SECRET  the studio bot's small "job result" call (see jobs/README.md)
-  CLAUDE_CODE_OAUTH_TOKEN  Victor's plan sign-in key, used only through the Claude Code CLI
+  CLAUDE_CODE_OAUTH_TOKEN  the editor's plan sign-in key, used only through the Claude Code CLI
 """
 import datetime as dt
 import json
@@ -44,7 +44,7 @@ def _post(url, data, headers, timeout=60):
 
 
 def telegram(text, file_path=None, caption=None):
-    """Direct message to Victor through the studio bot. Returns True when Telegram accepted it."""
+    """Direct message to the editor through the studio bot. Returns True when Telegram accepted it."""
     tok = os.environ.get("TG_BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN")
     chat = os.environ.get("TG_CHAT_ID") or os.environ.get("TELEGRAM_CHAT_ID")
     if not (tok and chat):
@@ -79,7 +79,7 @@ def bot_job_result(kind, payload):
 
 
 def claude(prompt, model="sonnet", tools=None, max_turns=1, system=None, timeout=900):
-    """One narrow question to Sonnet through the Claude Code CLI on Victor's plan. Returns the answer text.
+    """One narrow question to Sonnet through the Claude Code CLI on the editor's plan. Returns the answer text.
     Raises RuntimeError with a plain reason when the plan refuses or the CLI fails."""
     cmd = ["claude", "-p", "--model", model, "--max-turns", str(max_turns), "--output-format", "json"]
     if tools:
