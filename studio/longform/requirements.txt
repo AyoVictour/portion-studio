@@ -1,0 +1,3 @@
+# on top of studio/requirements.txt: the cover cut-out (thumbnail.py)
+rembg[cpu]
+telethon

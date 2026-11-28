@@ -1,0 +1,142 @@
+"""Propose the best moments of one sermon (job kind "propose").
+
+Payload: {"video": "<id>", "n": 6, "skip": [[start, end], ...] (already clipped), "rules": [learned rules], "examples": [...]}
+1. YouTube metadata + captions (the studio's own login), "most replayed" curve, [Applause]/[Laughter] marks.
+2. Two separate proposal passes (first half, second half with overlap), so nothing late in a long service is skimmed.
+3. A separate judge scores every candidate against the rubric and keeps the best n. Proposer and judge never see
+   each other's reasoning.
+4. Code checks every answer: quotes really in the captions near their time (made-up quotes are dropped), lengths,
+   not already clipped. The bot gets the proposals and shows them to Victor as cards.
+"""
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import common as c  # noqa: E402
+
+WORK = os.path.abspath("work")
+
+PROP_SCHEMA = {"type": "object", "required": ["proposals"], "properties": {"proposals": {"type": "array", "maxItems": 8, "items": {
+    "type": "object", "required": ["format", "start", "end", "hook_quote", "hook_time", "conclusion_quote", "headline", "why", "speaker"],
+    "properties": {"format": {"type": "string", "enum": ["short", "long"]}, "start": {"type": "string"}, "end": {"type": "string"},
+                   "hook_quote": {"type": "string"}, "hook_time": {"type": "string"}, "conclusion_quote": {"type": "string"},
+                   "headline": {"type": "string"}, "why": {"type": "string"}, "speaker": {"type": "string"}}}}}}
+JUDGE_SCHEMA = {"type": "object", "required": ["ranked"], "properties": {"ranked": {"type": "array", "items": {
+    "type": "object", "required": ["id", "score", "keep", "note"],
+    "properties": {"id": {"type": "integer"}, "score": {"type": "number"}, "keep": {"type": "boolean"}, "note": {"type": "string"}}}}}}
+
+
+def heat_hint(m):
+    """The 'most replayed' peaks: where viewers rewatched (yt-dlp heatmap), as a hint, never a rule."""
+    hm = m.get("heatmap") or []
+    if not hm:
+        return "Most replayed: not available."
+    top = sorted(hm, key=lambda h: -h.get("value", 0))[:8]
+    return "Most replayed (viewers rewatched these spans; a hint only): " + ", ".join(
+        f"{c.hms(h['start_time'])}-{c.hms(h['end_time'])} ({h['value']:.2f})" for h in sorted(top, key=lambda h: h["start_time"]))
+
+
+def check_props(words, lo, hi):
+    def check(ans):
+        bad = []
+        for i, p in enumerate(ans.get("proposals", [])):
+            try:
+                a, b, ht = c.secs(p["start"]), c.secs(p["end"]), c.secs(p["hook_time"])
+            except ValueError:
+                bad.append(f"proposal {i + 1}: times must be H:MM:SS")
+                continue
+            if not (lo - 60 <= a < b <= hi + 60):
+                bad.append(f"proposal {i + 1}: {p['start']}-{p['end']} is outside the transcript part you were given")
+            span = b - a
+            if p["format"] == "short" and not 25 <= span <= 300:
+                bad.append(f"proposal {i + 1}: a short needs 25-300 s of source, this is {span:.0f} s")
+            if p["format"] == "long" and not 300 <= span <= 1800:
+                bad.append(f"proposal {i + 1}: a long-form section needs 5-30 min of source, this is {span / 60:.1f} min")
+            if c.quote_score(words, p["hook_quote"], ht) < 0.8:
+                bad.append(f"proposal {i + 1}: the hook quote is not word for word in the transcript near {p['hook_time']}")
+        return bad
+    return check
+
+
+def main():
+    pay = c.job()
+    vid, n = pay["video"], int(pay.get("n", 6))
+    with c.Step("youtube"):
+        m = c.meta(vid)
+        cap = c.captions(vid, WORK)
+    info = {"title": m.get("title"), "channel": m.get("channel"), "channel_id": m.get("channel_id"), "duration": m.get("duration"),
+            "views": m.get("view_count"), "upload_date": m.get("upload_date"), "live_status": m.get("live_status")}
+    if not cap:
+        c.report("no_captions", info=info, reason="YouTube has no captions for this video yet")
+        return
+    words = c.caption_words(cap, keep_marks=True)
+    plain = [(t, w) for t, w in words if not w.startswith("[")]
+    dur = float(m.get("duration") or plain[-1][0])
+    system = c.scrub(c.prompt("propose")).replace("{rules}", c.scrub(c.playbook_file("rules/house.md", "")))
+    learned = pay.get("rules") or []
+    if learned:
+        system += "\n\nRules learned from the editor's reviews (follow them):\n- " + "\n- ".join(learned)
+    head = (f"Sermon: {m.get('title')}\nChannel: {m.get('channel')}\nLength: {c.hms(dur)}\nViews so far: {m.get('view_count')}\n"
+            f"{heat_hint(m)}\nAlready clipped (skip these spans): "
+            + (", ".join(f"{c.hms(a)}-{c.hms(b)}" for a, b in pay.get("skip", [])) or "none") + "\n")
+    # two halves with 4 minutes of overlap, so a story across the middle is seen whole once
+    mid = dur / 2
+    halves = [(0, mid + 120), (mid - 120, dur + 1)] if dur > 2400 else [(0, dur + 1)]
+    cands = []
+    try:
+        for k, (lo, hi) in enumerate(halves):
+            part = [(t, w) for t, w in words if lo <= t < hi]
+            if not part:
+                continue
+            user = head + (f"\nThis is part {k + 1} of {len(halves)} of the transcript ({c.hms(lo)} to {c.hms(min(hi, dur))}). "
+                           f"Propose the {6 if len(halves) > 1 else 8} strongest moments in THIS part only.\n" if len(halves) > 1 else
+                           "\nPropose the 8 strongest moments.\n") + "\nTranscript (YouTube captions, time = start of each line):\n" + c.transcript(part)
+            with c.Step(f"propose pass {k + 1}"):
+                ans = c.brain(system, user, PROP_SCHEMA, check=check_props(plain, lo, hi), label=f"propose {k + 1}")
+            for p in ans["proposals"]:
+                p["pass"] = k + 1
+                cands.append(p)
+        # drop failed and overlapping candidates in code (the judge only sees real ones)
+        good = []
+        for p in cands:
+            a, b, ht = c.secs(p["start"]), c.secs(p["end"]), c.secs(p["hook_time"])
+            p["quote_ok"] = c.quote_score(plain, p["hook_quote"], ht)
+            p["end_ok"] = c.quote_score(plain, p["conclusion_quote"], b, window=200)
+            if p["quote_ok"] < 0.8:
+                continue
+            if any(min(b, y) - max(a, x) > 0.5 * (b - a) for x, y in pay.get("skip", [])):
+                continue
+            if any(q["format"] == p["format"] and min(b, c.secs(q["end"])) - max(a, c.secs(q["start"])) > 0.6 * (b - a) for q in good):
+                continue
+            good.append(p)
+        if not good:
+            c.report("failed", info=info, reason="no proposal passed the quote check")
+            return
+        judge_user = head + "\nCandidates (each with the transcript around it):\n\n" + "\n\n".join(
+            f"#{i} [{p['format']}] {p['start']}-{p['end']} | hook: \"{p['hook_quote']}\" ({p['hook_time']}) | headline: {p['headline']}\n"
+            + c.transcript([(t, w) for t, w in words if c.secs(p['start']) - 20 <= t <= c.secs(p['end']) + 20])
+            for i, p in enumerate(good)) + f"\n\nScore every candidate and keep the best {n}."
+        with c.Step("judge"):
+            j = c.brain(c.scrub(c.prompt("judge")), judge_user, JUDGE_SCHEMA,
+                        check=lambda a: [] if all(0 <= r["id"] < len(good) for r in a["ranked"]) else ["ids must be the # numbers given"],
+                        label="judge")
+    except c.PlanLimit as e:
+        c.limit_wait(e)
+    ranked = sorted((r for r in j["ranked"] if r.get("keep")), key=lambda r: -r["score"])
+    seen, out = set(), []
+    for r in ranked:
+        if r["id"] in seen:
+            continue
+        seen.add(r["id"])
+        p = dict(good[r["id"]], score=r["score"], judge=r["note"])
+        p["start_s"], p["end_s"], p["hook_s"] = c.secs(p["start"]), c.secs(p["end"]), c.secs(p["hook_time"])
+        out.append(p)
+        if len(out) >= n:
+            break
+    c.report("proposals", info=info, proposals=out, candidates=len(cands), usage=c.USAGE)
+    c.log(f"{len(out)} proposals sent")
+
+
+if __name__ == "__main__":
+    c.guarded(main)

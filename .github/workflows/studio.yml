@@ -1,0 +1,102 @@
+# The studio's cloud jobs, started by the bot (Cloudflare Worker) through the GitHub API.
+# Inputs carry only the kind and the bot's job id: the job's details come from the bot, so nothing private is in this
+# public repo's run list or logs. Logs print step names and times only. Media never become run artifacts.
+#   gh workflow run studio.yml -f kind=make -f job=<id>
+name: studio
+run-name: "${{ inputs.kind }} ${{ inputs.job }}"
+on:
+  workflow_dispatch:
+    inputs:
+      kind: { description: "propose | make | listen | scout", required: true }
+      job: { description: "the bot's job id", required: true }
+
+permissions:
+  contents: read
+
+env:
+  JOB_ID: ${{ inputs.job }}
+  KIND: ${{ inputs.kind }}
+  WORKER_URL: ${{ secrets.WORKER_URL }}
+  RUNNER_SECRET: ${{ secrets.RUNNER_SECRET }}
+  TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+  TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+  CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+  PLAYBOOK_DIR: ${{ github.workspace }}/playbook
+  HF_HUB_DISABLE_TELEMETRY: "1"
+  DO_NOT_TRACK: "1"
+  DISABLE_TELEMETRY: "1"
+  DISABLE_AUTOUPDATER: "1"
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.kind == 'listen' && 355 || inputs.kind == 'make' && 120 || 40 }}
+    steps:
+      - name: Start clock
+        run: echo "T0=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v5
+
+      - name: Playbook (private)
+        uses: actions/checkout@v5
+        with:
+          repository: AyoVictour/portion-playbook
+          ssh-key: ${{ secrets.PLAYBOOK_KEY }}
+          path: playbook
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: studio/requirements.txt
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+
+      - name: Tools
+        timeout-minutes: 15
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/ff"
+          if timeout 180 curl -sL --fail --retry 3 -o "$RUNNER_TEMP/ff/ff.tar.xz" \
+               https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.0-latest-linux64-gpl-9.0.tar.xz; then
+            tar -xf "$RUNNER_TEMP/ff/ff.tar.xz" -C "$RUNNER_TEMP/ff" --strip-components=1
+            sudo cp "$RUNNER_TEMP/ff/bin/ffmpeg" "$RUNNER_TEMP/ff/bin/ffprobe" /usr/local/bin/
+          else
+            timeout 300 sudo apt-get -qq update; timeout 300 sudo apt-get -qq install -y --no-install-recommends ffmpeg > /dev/null
+          fi
+          for i in 1 2 3; do timeout 300 python -m pip install -q --timeout 60 --retries 5 -r studio/requirements.txt requests && break; echo "pip try $i failed"; sleep 5; done
+          timeout 300 npm i -g --no-audit --no-fund @anthropic-ai/claude-code > /dev/null
+          if [ "$KIND" = "make" ]; then
+            (cd studio/cl/projects/portion_media/tools/motion && timeout 300 npm ci --no-audit --no-fund > /dev/null)
+          fi
+          echo "cpus $(nproc), ram $(free -g | awk '/Mem/{print $2}') GB, $(ffmpeg -version | head -1 | cut -d' ' -f1-3)"
+
+      - name: Whisper model cache
+        if: inputs.kind == 'make' || inputs.kind == 'listen'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: whisper-large-v3-turbo-v1
+
+      - name: YouTube login
+        env: { YT_COOKIES: "${{ secrets.YT_COOKIES }}" }
+        run: |
+          printf '%s' "$YT_COOKIES" > "$RUNNER_TEMP/cookies.txt"; chmod 600 "$RUNNER_TEMP/cookies.txt"
+          echo "COOKIES_FILE=$RUNNER_TEMP/cookies.txt" >> "$GITHUB_ENV"
+          echo "SETUP_SECONDS=$(( $(date +%s) - T0 ))" >> "$GITHUB_ENV"
+
+      - name: Run
+        run: |
+          case "$KIND" in propose|make|listen|scout) ;; *) echo "unknown kind"; exit 1;; esac
+          python "studio/runner/$KIND.py"
+
+      - name: Tell the bot this job failed
+        if: failure() || cancelled()
+        env: { JOB_STATUS: "${{ job.status }}" }
+        run: |
+          curl -s -m 20 -X POST "$WORKER_URL/runner/report" -H "authorization: Bearer $RUNNER_SECRET" -H 'content-type: application/json' \
+            -H 'user-agent: portion-studio-runner/1.0' \
+            -d "{\"job\":\"$JOB_ID\",\"stage\":\"failed\",\"run_id\":\"$GITHUB_RUN_ID\",\"reason\":\"the cloud job ended: $JOB_STATUS\"}" > /dev/null || true

@@ -1,0 +1,35 @@
+"""Send a big video (up to 2 GB) to Victor's chat as the studio bot, over Telegram's app protocol (the bot service stops at 50 MB).
+
+  python studio/longform/tg_upload.py <file.mp4> "<caption>"
+
+Needs TG_API_ID and TG_API_HASH (an app id + hash from my.telegram.org; Night School's pair works too: they belong to the account,
+not to a bot), plus TG_BOT_TOKEN and TG_CHAT_ID. The chat must have written to the bot once. Prints nothing private.
+"""
+import asyncio
+import os
+import subprocess
+import sys
+
+
+async def send(path, caption):
+    from telethon import TelegramClient
+    from telethon.sessions import StringSession
+    from telethon.tl.types import DocumentAttributeVideo, InputPeerUser
+    info = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height:format=duration", "-of", "csv=p=0:s=,", path],
+                          capture_output=True, text=True).stdout.split()
+    w, h = (int(x) for x in info[0].split(",")[:2])
+    secs = int(float(info[1].split(",")[-1])) if len(info) > 1 else 0
+    thumb = path + ".jpg"
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", "60", "-i", path, "-frames:v", "1", "-vf", "scale=320:-2", thumb])
+    client = TelegramClient(StringSession(), int(os.environ["TG_API_ID"]), os.environ["TG_API_HASH"], receive_updates=False)
+    await client.start(bot_token=os.environ["TG_BOT_TOKEN"])
+    try:
+        await client.send_file(InputPeerUser(int(os.environ["TG_CHAT_ID"]), 0), path, caption=caption[:1000], supports_streaming=True,
+                               thumb=thumb if os.path.exists(thumb) else None,
+                               attributes=[DocumentAttributeVideo(duration=secs, w=w, h=h, supports_streaming=True)])
+    finally:
+        await client.disconnect()
+
+
+if __name__ == "__main__":
+    asyncio.run(send(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else ""))

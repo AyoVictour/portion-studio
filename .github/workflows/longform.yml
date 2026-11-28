@@ -1,0 +1,85 @@
+# Long-form video + thumbnails, started by the bot (same protocol as studio.yml): the inputs carry only the job id.
+# The payload (what to cut, titles, chapters) comes from the bot; logs print step names and times only; media never
+# become run artifacts (Telegram only).   gh workflow run longform.yml -f job=<id>
+# Test mode (private scratch repo only): -f test=yes uses the release "lftestdata" instead of YouTube and the bot.
+name: longform
+run-name: "longform ${{ inputs.job }}"
+on:
+  workflow_dispatch:
+    inputs:
+      job: { description: "the bot's job id", required: true }
+      test: { description: "yes = test data from the release lftestdata", default: "no" }
+
+permissions:
+  contents: read
+
+env:
+  JOB_ID: ${{ inputs.job }}
+  WORKER_URL: ${{ secrets.WORKER_URL }}
+  RUNNER_SECRET: ${{ secrets.RUNNER_SECRET }}
+  TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+  TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+  TG_API_ID: ${{ secrets.TG_API_ID }}
+  TG_API_HASH: ${{ secrets.TG_API_HASH }}
+  YT_COOKIES: ${{ secrets.YT_COOKIES }}
+  CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+  HF_HUB_DISABLE_TELEMETRY: "1"
+  DO_NOT_TRACK: "1"
+  DISABLE_TELEMETRY: "1"
+  DISABLE_AUTOUPDATER: "1"
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Start clock
+        run: echo "T0=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+      - name: Tools
+        timeout-minutes: 15
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/ff"
+          if timeout 180 curl -sL --fail --retry 3 -o "$RUNNER_TEMP/ff/ff.tar.xz" \
+               https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.0-latest-linux64-gpl-9.0.tar.xz; then
+            tar -xf "$RUNNER_TEMP/ff/ff.tar.xz" -C "$RUNNER_TEMP/ff" --strip-components=1
+            sudo cp "$RUNNER_TEMP/ff/bin/ffmpeg" "$RUNNER_TEMP/ff/bin/ffprobe" /usr/local/bin/
+          else
+            sudo apt-get -qq update; sudo apt-get -qq install -y --no-install-recommends ffmpeg > /dev/null
+          fi
+          for i in 1 2 3; do python -m pip install -q --timeout 60 --retries 5 -r studio/requirements.txt -r studio/longform/requirements.txt && break; sleep 5; done
+          npm install -g @anthropic-ai/claude-code > /dev/null
+          echo "SETUP_SECONDS=$(( $(date +%s) - T0 ))" >> "$GITHUB_ENV"
+      - name: Whisper model cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: whisper-large-v3-turbo-v1
+      - name: Test data
+        if: inputs.test == 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/td"
+          gh release download lftestdata -p lftd.tar -D "$RUNNER_TEMP" --repo "$GITHUB_REPOSITORY"
+          tar -xf "$RUNNER_TEMP/lftd.tar" -C "$RUNNER_TEMP/td"
+          python - <<'PY'
+          import json, os
+          td = os.environ["RUNNER_TEMP"] + "/td"
+          e = json.load(open(td + "/sermon/longform.json"))["private_relationship"]
+          src = e.pop("source")
+          json.dump({"kind": "longform", "name": "private_relationship", "source": {"file": td + "/sermon/work/sections/sec_2250.mp4"},
+                     "spec": e, "thumb": {"face_s": 30, "inset_s": 300, "text": "Does He *Love* You?|~Watch before you say yes", "delogo": [30, 30, 340, 150]}},
+                    open(os.environ["RUNNER_TEMP"] + "/job.json", "w"))
+          PY
+          echo "JOB_FILE=$RUNNER_TEMP/job.json" >> "$GITHUB_ENV"
+      - name: Long-form
+        run: python studio/longform/longform_job.py

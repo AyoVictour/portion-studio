@@ -1,0 +1,582 @@
+"""Make one clip in the cloud (job kind "make"), from a picked moment to the finished file in Victor's Telegram.
+
+Payload: {"clip": <bot clip id>, "video": "<id>", "moment": {start_s, end_s, hook_quote, hook_s, headline, why, format},
+          "live": null | {"seg": 2.0, "sq_from": n, "sq_to": m}, "preacher": {...}, "rules": [...], "examples": [...],
+          "note": null | "<Victor's note>", "prev": null | {previous plan}}
+Steps (each timed): section (VOD sections or live pieces) -> Whisper -> cut plan (Sonnet, one narrow question, checked in
+code) -> edges snapped into silence (code, from the sound) -> pm_clip cut + words -> proofread (Whisper vs YouTube,
+Sonnet settles each disagreement) -> framing (pm_clip's tracker + wide shots shown whole) -> pm_clip render -> checks
+(language, loudness, length) -> a look at the finished frames (Sonnet) -> captions -> Telegram -> the bot.
+"""
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import common as c  # noqa: E402
+
+CL = os.path.abspath(os.path.join(HERE, "..", "cl"))
+TOOLS = os.path.join(CL, "projects", "portion_media", "tools")
+PM = os.path.join(TOOLS, "pm_clip.py")
+FONTS = os.path.join(CL, "projects", "portion_media", "brand", "fonts")
+SERMON = os.path.join(CL, "projects", "portion_media", "sermons", "JOB")
+WORK = os.path.join(SERMON, "work")
+NAME = "clip"
+PAD = 25                                   # seconds fetched around the moment
+FMT = ("137+bestaudio[ext=m4a][format_note*=original]/299+bestaudio[ext=m4a][format_note*=original]/137+140/299+140/"
+       "136+bestaudio[ext=m4a][format_note*=original]/298+bestaudio[ext=m4a][format_note*=original]/136+140/298+140/"
+       "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080]")
+WMODEL = None
+
+
+def sh(cmd, timeout=None, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, **kw)
+
+
+def duration(path):
+    r = sh(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path])
+    try:
+        return float(r.stdout.strip())
+    except ValueError:
+        return 0.0
+
+
+def whisper():
+    global WMODEL
+    if WMODEL is None:
+        sys.path.insert(0, os.path.join(CL, "core"))
+        import x_formatter as xf
+        from faster_whisper import WhisperModel
+        WMODEL = WhisperModel(xf.local_model("large-v3-turbo"), device="cpu", compute_type="int8", cpu_threads=os.cpu_count() or 4)
+    return WMODEL
+
+
+# ---------- 1. the section ----------
+
+def section_vod(vid, a, b, out):
+    for attempt in range(1, 7):
+        if os.path.exists(out) and duration(out) >= (b - a) - 3:
+            return
+        if os.path.exists(out):
+            os.remove(out)
+        rc, _, err = c.ytdlp(["-q", "-f", FMT, "--merge-output-format", "mp4", "--downloader", "ffmpeg", "--downloader-args",
+                              "ffmpeg_i:-reconnect 1 -reconnect_streamed 1 -reconnect_on_network_error 1 -reconnect_delay_max 20 -rw_timeout 30000000",
+                              "--download-sections", f"*{a:.1f}-{b:.1f}", "-o", out[:-4] + ".%(ext)s", "--", vid], timeout=900)
+        if c.BOT_WALL.search(err):
+            raise RuntimeError("youtube login refused (bot check): " + err.strip()[-200:])
+        if os.path.exists(out) and duration(out) >= (b - a) - 3:
+            return
+        time.sleep(15 * attempt)
+    raise RuntimeError(f"section download failed: {err.strip()[-300:]}")
+
+
+def section_live(vid, live, out):
+    """Build the section from the live stream's own numbered pieces (event mode: no waiting for the replay)."""
+    fmt = "137+140/299+140/136+140/298+140/bv*[height<=1080]+140"
+    for attempt in range(4):
+        rc, o, err = c.ytdlp(["--live-from-start", "-f", fmt, "--print", "urls", "--", vid], timeout=180)
+        urls = [l for l in o.splitlines() if l.startswith("http")]
+        if len(urls) >= 2:
+            break
+        time.sleep(15)
+    else:
+        return False                                       # not live any more: the caller uses the replay
+    d = os.path.join(WORK, "pieces")
+    for kind, url in (("v", urls[0]), ("a", urls[1])):
+        os.makedirs(os.path.join(d, kind), exist_ok=True)
+        nums = list(range(int(live["sq_from"]), int(live["sq_to"]) + 1))
+        for rnd in range(4):
+            need = [n for n in nums if not os.path.exists(os.path.join(d, kind, f"{n}.m4s"))]
+            if not need:
+                break
+            cfg = os.path.join(d, kind + ".cfg")
+            with open(cfg, "w") as f:
+                for n in need:
+                    f.write(f'url = "{url}&sq={n}"\noutput = "{os.path.join(d, kind, str(n) + ".m4s").replace(os.sep, "/")}"\n')
+            sh(["curl", "-sL", "--fail", "--remove-on-error", "--parallel", "--parallel-max", "8", "--max-time", "60",
+                "--retry", "3", "--retry-delay", "2", "-K", cfg], timeout=900)
+        with open(os.path.join(d, kind + ".mp4"), "wb") as f:
+            for n in nums:
+                p = os.path.join(d, kind, f"{n}.m4s")
+                if os.path.exists(p):
+                    f.write(open(p, "rb").read())
+    # re-zero the stream clock (pieces carry the live position) in one quick encode
+    r = sh(["ffmpeg", "-y", "-v", "error", "-i", os.path.join(d, "v.mp4"), "-i", os.path.join(d, "a.mp4"),
+            "-filter_complex", "[0:v]setpts=PTS-STARTPTS[v];[1:a]asetpts=PTS-STARTPTS,aresample=async=1[a]",
+            "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "15", "-c:a", "aac", "-b:a", "192k",
+            "-movflags", "+faststart", out], timeout=1800)
+    if r.returncode != 0:
+        raise RuntimeError("live section build failed: " + r.stderr[-300:])
+    shutil.rmtree(d, ignore_errors=True)
+    return True
+
+
+# ---------- 2. words and phrases ----------
+
+def phrases(words, gap=0.32, most=14):
+    """Section words grouped into short phrases (split at sentence ends and pauses): the cut plan picks whole phrases,
+    so every cut falls between words."""
+    out, cur = [], []
+    for i, w in enumerate(words):
+        if cur and (w["start"] - words[i - 1]["end"] > gap or len(cur) >= most):
+            out.append(cur)
+            cur = []
+        cur.append(i)
+        if re.search(r"[.?!]$", w["text"]) and len(cur) >= 3:
+            out.append(cur)
+            cur = []
+    if cur:
+        out.append(cur)
+    return [{"id": k, "w0": p[0], "w1": p[-1], "start": words[p[0]]["start"], "end": words[p[-1]]["end"],
+             "text": " ".join(words[i]["text"] for i in p)} for k, p in enumerate(out)]
+
+
+# ---------- 3. cut plan ----------
+
+CUT_SCHEMA = {"type": "object", "required": ["ranges", "mono_first", "headline", "hook_lines", "hook_key", "label", "end_line", "flags", "why"],
+              "properties": {
+                  "ranges": {"type": "array", "minItems": 1, "maxItems": 9, "items": {"type": "object", "required": ["from", "to", "role"],
+                             "properties": {"from": {"type": "integer"}, "to": {"type": "integer"}, "role": {"type": "string"}}}},
+                  "mono_first": {"type": "boolean"}, "headline": {"type": "string"},
+                  "hook_lines": {"type": "array", "minItems": 1, "maxItems": 3, "items": {"type": "string"}},
+                  "hook_key": {"type": "string"}, "label": {"type": "string"}, "end_line": {"type": "string"},
+                  "flags": {"type": "array", "items": {"type": "string"}}, "why": {"type": "string"},
+                  "rule": {"type": "string"}}}
+
+
+def text_width(text, font, size):
+    from PIL import ImageFont
+    return ImageFont.truetype(os.path.join(FONTS, font), size).getlength(text)
+
+
+def check_plan(ph, fmt):
+    def check(p):
+        bad = []
+        n = len(ph)
+        total = 0.0
+        for k, r in enumerate(p["ranges"]):
+            if not (0 <= r["from"] <= r["to"] < n):
+                bad.append(f"range {k + 1}: phrase ids must be 0-{n - 1} with from <= to")
+                continue
+            total += ph[r["to"]]["end"] - ph[r["from"]]["start"] + 0.5
+        lo, hi = (30, 150) if fmt != "long" else (240, 1500)
+        if not lo <= total <= hi:
+            bad.append(f"the clip would be about {total:.0f} s; it must be {lo}-{hi} s")
+        if p.get("mono_first") and len(p["ranges"]) > 1 and p["ranges"][0]["from"] <= p["ranges"][1]["from"]:
+            bad.append("mono_first is only for a hook taken from LATER in the story (range 1 must come after range 2 in time)")
+        joined = " ".join(l.strip() for l in p["hook_lines"])
+        if re.sub(r"\s+", " ", joined).strip() != re.sub(r"\s+", " ", p["headline"]).strip():
+            bad.append("hook_lines joined with spaces must equal the headline word for word")
+        if not 2 <= len(p["hook_lines"]) <= 3:
+            bad.append("the headline must be broken into 2 or 3 hook_lines")
+        for l in p["hook_lines"]:
+            if text_width(l, "Figtree-ExtraBold.ttf", 74) > 852:
+                bad.append(f"hook line too wide for the screen: '{l}' (keep each line to about 22 characters)")
+        if p["hook_key"] and p["hook_key"].lower().strip(".,!?") not in [w.lower().strip(".,!?'\"") for w in p["headline"].split()]:
+            bad.append("hook_key must be one word of the headline")
+        if text_width(p["end_line"], "Literata-SemiBoldItalic.ttf", 50) > 920 or len(p["end_line"]) > 40:
+            bad.append(f"end_line too long: '{p['end_line']}' (at most about 35 characters)")
+        if text_width(p["label"], "Figtree-SemiBold.ttf", 34) > 852:
+            bad.append("label too long")
+        return bad
+    return check
+
+
+def plan_user(pay, m, ph, yt_text, examples):
+    mo = pay["moment"]
+    lines = [f"Sermon: {m.get('title')}", f"Channel: {m.get('channel')}",
+             f"Preacher (as shown on screen): {(pay.get('preacher') or {}).get('label') or 'check the transcript and the channel'}",
+             f"Format: {mo.get('format', 'short')}",
+             f"The picked moment: hook \"{mo.get('hook_quote')}\"; idea for the headline: \"{mo.get('headline')}\"; why: {mo.get('why')}", ""]
+    if examples:
+        lines += ["Clips the editor approved (headline | hook lines | end line):"]
+        lines += [f"- {e.get('headline')} | {' / '.join(e.get('hook_lines') or [])} | {e.get('end_line') or ''}" for e in examples[:12]]
+        lines.append("")
+    if pay.get("note"):
+        lines += ["THE EDITOR SENT THIS CLIP BACK WITH A NOTE. Make a new plan that fixes it:", f"Note: {pay['note']}",
+                  "Previous plan: " + json.dumps(pay.get("prev") or {}, ensure_ascii=False)[:3000],
+                  "Also write `rule`: the general rule this note implies for every future clip, in one plain sentence "
+                  "(empty if the note is only about this clip).", ""]
+    lines += ["Phrases of the section (id [start-end seconds] text). Ranges are whole phrases, from id to id:"]
+    lines += [f"P{p['id']} [{p['start']:.2f}-{p['end']:.2f}] {p['text']}" for p in ph]
+    if yt_text:
+        lines += ["", "YouTube's captions for the same minutes (a second hearing; words may differ):", yt_text]
+    return "\n".join(lines)
+
+
+# ---------- 4. edges into silence (code decides, from the sound) ----------
+
+def envelope(path):
+    raw = sh_bytes(["ffmpeg", "-v", "error", "-i", path, "-ac", "1", "-ar", "16000", "-f", "s16le", "-"])
+    pcm = np.frombuffer(raw, np.int16).astype(np.float32)
+    hop = 160                                                   # 10 ms
+    n = len(pcm) // hop
+    frames = pcm[:n * hop].reshape(n, hop)
+    return 20 * np.log10(np.sqrt((frames ** 2).mean(axis=1)) + 1e-9)
+
+
+def sh_bytes(cmd):
+    return subprocess.run(cmd, capture_output=True).stdout
+
+
+def quietest(env, t0, t1):
+    a, b = max(0, int(t0 * 100)), min(len(env), int(t1 * 100))
+    if b <= a:
+        return (t0 + t1) / 2
+    k = a + int(np.argmin(env[a:b]))
+    return k / 100.0 + 0.005
+
+
+def snap(words, ph, plan, env, sec_len):
+    """Range edges from phrases: start in the quiet 0.1-0.45 s before the first word, end in the quiet after the last
+    word (never within 0.3 s of it when the pause allows); the last range runs on into the room's response."""
+    out = []
+    rs = plan["ranges"]
+    hold = 0.0
+    for k, r in enumerate(rs):
+        w0, w1 = ph[r["from"]]["w0"], ph[r["to"]]["w1"]
+        t_in, t_out = words[w0]["start"], words[w1]["end"]
+        prev_end = words[w0 - 1]["end"] if w0 > 0 else 0.0
+        next_start = words[w1 + 1]["start"] if w1 + 1 < len(words) else sec_len
+        lo = max(prev_end + 0.03, t_in - 0.45)
+        a = quietest(env, lo, max(lo + 0.02, t_in - 0.1)) if t_in - 0.1 > lo else max(prev_end + 0.02, t_in - 0.12)
+        if k == len(rs) - 1:
+            # the end: the pause or the congregation's response (amen, applause), up to 2.8 s, never the next sentence
+            room = next_start - 0.08 - t_out
+            b = t_out + max(0.3, min(2.8, room)) if room > 0.35 else quietest(env, t_out + 0.08, max(t_out + 0.1, next_start - 0.03))
+            hold = round(max(0.0, 2.6 - (b - t_out)), 2)
+        else:
+            hi = next_start - 0.05
+            b = quietest(env, t_out + 0.3, hi) if hi > t_out + 0.35 else quietest(env, t_out + 0.08, max(t_out + 0.1, hi))
+        out.append([max(0.0, a), min(sec_len - 0.05, b)])
+    return out, hold
+
+
+def ts(x):
+    return f"{int(x // 3600):02d}:{int(x // 60 % 60):02d}:{x % 60:06.3f}"
+
+
+def clock_offset(words, yt_abs, a):
+    """Where section second 0 sits on YouTube's clock: the median gap between matching words (Whisper vs captions).
+    A section download starts on the keyframe before the asked time, up to ~6 s early."""
+    import difflib
+    yt = [(t, w) for t, w in yt_abs if a - 30 <= t <= a + words[-1]["end"] + 30]
+    nw = [re.sub(r"[^\w']", "", w["text"].lower()) for w in words]
+    ny = [re.sub(r"[^\w']", "", w.lower()) for _, w in yt]
+    sm = difflib.SequenceMatcher(None, nw, ny, autojunk=False)
+    d = [yt[j + k][0] - words[i + k]["start"] for i, j, n in sm.get_matching_blocks() if n >= 3 for k in range(n)]
+    if len(d) < 15:
+        return a
+    off = float(np.median(d))
+    return off if abs(off - a) < 15 else a
+
+
+# ---------- 5. proofread ----------
+
+FIX_SCHEMA = {"type": "object", "required": ["decisions", "flags"], "properties": {
+    "decisions": {"type": "array", "items": {"type": "object", "required": ["id", "text"],
+                  "properties": {"id": {"type": "integer"}, "text": {"type": "string"}}}},
+    "flags": {"type": "array", "items": {"type": "object", "required": ["i", "why"],
+              "properties": {"i": {"type": "integer"}, "why": {"type": "string"}}}}}}
+
+
+def proofread(words, yt_clip, names, label):
+    """words: Whisper's clip words. yt_clip: YouTube's words in clip time (or []). Returns (fixed words, flags)."""
+    import difflib
+    nw = [re.sub(r"[^\w']", "", w["text"].lower()) for w in words]
+    issues = []
+    if yt_clip:
+        ny = [re.sub(r"[^\w']", "", w["text"].lower()) for w in yt_clip]
+        sm = difflib.SequenceMatcher(None, nw, ny, autojunk=False)
+        for op, a, b, x, y in sm.get_opcodes():
+            if op == "equal" or (op == "insert"):
+                continue
+            issues.append({"i": a, "n": b - a, "whisper": " ".join(w["text"] for w in words[a:b]),
+                           "youtube": " ".join(w["text"] for w in yt_clip[x:y])})
+    taken = {k for it in issues for k in range(it["i"], it["i"] + it["n"])}
+    for i, w in enumerate(words):
+        if w.get("p", 1) < 0.55 and i not in taken:
+            issues.append({"i": i, "n": 1, "whisper": w["text"], "youtube": "(low confidence)"})
+    issues.sort(key=lambda it: it["i"])
+    text = " ".join(f"[{i}]{w['text']}" for i, w in enumerate(words))
+    user = (f"Preacher: {label}\nNames that may appear (spell them like this): {', '.join(names) or 'none listed'}\n\n"
+            f"The clip's subtitles (Whisper), each word with its index:\n{text}\n\n"
+            "Places where YouTube's captions heard something else, or Whisper was unsure:\n"
+            + ("\n".join(f"#{k} words [{it['i']}..{it['i'] + it['n'] - 1}] whisper: \"{it['whisper']}\" | youtube: \"{it['youtube']}\""
+                         for k, it in enumerate(issues)) or "(none)")
+            + "\n\nFor every # give the final text for those words (copy Whisper's words if they are right; empty text "
+              "removes them). Then read the whole text once as sentences, for sense: list in `flags` any word index whose line "
+              "still makes no sense or that is Yoruba/Pidgin/Igbo (give the English meaning in `why`).")
+    ans = c.brain(c.scrub(c.prompt("proofread")), user, FIX_SCHEMA,
+                  check=lambda a: [] if all(0 <= d["id"] < len(issues) for d in a["decisions"]) else ["ids must be the # numbers"],
+                  label="proofread")
+    out = [dict(w) for w in words]
+    repl = {}
+    for d in ans["decisions"]:
+        it = issues[d["id"]]
+        new = d["text"].split()
+        old = [w["text"] for w in words[it["i"]:it["i"] + it["n"]]]
+        if [re.sub(r"[^\w']", "", x.lower()) for x in new] != [re.sub(r"[^\w']", "", x.lower()) for x in old]:
+            repl[it["i"]] = (it["n"], new)
+    for i in sorted(repl, reverse=True):                       # from the end, so indexes stay valid
+        n, new = repl[i]
+        seg = out[i:i + n]
+        if not seg:
+            continue
+        t0, t1 = seg[0]["start"], seg[-1]["end"]
+        k = len(new)
+        out[i:i + n] = [dict(seg[0], text=x, start=round(t0 + (t1 - t0) * j / k, 3), end=round(t0 + (t1 - t0) * (j + 1) / k, 3), p=1.0)
+                        for j, x in enumerate(new)]
+    flags = [{"t": round(words[min(f["i"], len(words) - 1)]["start"], 1), "text": " ".join(w["text"] for w in words[max(0, f["i"] - 4):f["i"] + 5]),
+              "why": f["why"]} for f in ans["flags"] if 0 <= f["i"] < len(words)]
+    return out, flags, len(repl), len(issues)
+
+
+# ---------- 6. framing ----------
+
+def frame_and_fit(spec):
+    """pm_clip's tracker, plus wide shots shown whole (a tiny preacher in a 9:16 crop looks lost) and the head placed
+    just under the bar (src_y from where the faces really are)."""
+    sys.path.insert(0, TOOLS)
+    import pm_clip as pm
+    clip = os.path.join(WORK, NAME + "_cut.mp4")
+    fr = spec.get("framing", {})
+    a = pm.analyse(clip)
+    x0, shots = pm.track(a, fr.get("dark_cue", False), fr.get("overrides"), fr.get("x0_range"), fr.get("cuts"))
+    fit, tops, chins, hs = [], [], [], []
+    for k, (s0, s1) in enumerate(shots):
+        sampled = [i for i in range(s0, s1) if i in a["faces"]]
+        biggest = [max(a["faces"][i], key=lambda f: f["w"]) for i in sampled if a["faces"][i]]
+        frac = len(biggest) / max(1, len(sampled))
+        med = float(np.median([f["w"] for f in biggest])) if biggest else 0.0
+        if (s1 - s0) / a["fps"] >= 0.4 and (frac < 0.4 or med < 95):
+            fit.append(k)
+        else:
+            tops += [f["cy"] - 0.85 * f["h"] for f in biggest]
+            chins += [f["cy"] + 0.65 * f["h"] for f in biggest]
+            hs += [f["h"] for f in biggest]
+    np.savez(os.path.join(WORK, NAME + ".track.npz"), x0=x0, n=a["n"], fps=a["fps"], shots=np.array(shots))
+    pm.shot_sheet(clip, a, x0, shots, os.path.join(WORK, NAME + "_shots.png"))
+    pm.audit_sheet(clip, x0, os.path.join(WORK, NAME + "_audit.jpg"))
+    tb = dict(spec["topbar"])
+    if tops:
+        top = float(np.percentile(tops, 10))
+        tb["src_y"] = int(max(0, min(150, top - 70)))
+        chin = float(np.percentile(chins, 90))
+        if float(np.median(hs)) > 250 or 625 + (chin - tb["src_y"]) * tb["scale"] > 1035:
+            tb["scale"] = 0.85                                    # big close-ups: a little wider so the chin clears the subtitles
+    return fit, tb, len(shots)
+
+
+# ---------- 7. look ----------
+
+LOOK_SCHEMA = {"type": "object", "required": ["ok", "problems"], "properties": {"ok": {"type": "boolean"},
+               "problems": {"type": "array", "items": {"type": "object", "required": ["t", "what"],
+                            "properties": {"t": {"type": "number"}, "what": {"type": "string"}}}}}}
+
+
+def look(out, every=3.0):
+    sheet = os.path.join(WORK, "look_sheet.jpg")
+    dur = duration(out)
+    n = max(1, int(dur // every))
+    cols = 6
+    rows = (n + cols - 1) // cols
+    font = os.path.join(FONTS, "Figtree-SemiBold.ttf").replace("\\", "/").replace(":", "\\:")
+    sh(["ffmpeg", "-y", "-v", "error", "-i", out, "-vf", f"fps=1/{every},scale=216:384,drawtext=fontfile='{font}':text='%{{pts\\:hms}}':x=6:y=6:fontsize=18:fontcolor=yellow:box=1:boxcolor=black,tile={cols}x{rows}",
+        "-frames:v", "1", "-q:v", "3", sheet])
+    first = os.path.join(WORK, "look_first.jpg")
+    sh(["ffmpeg", "-y", "-v", "error", "-i", out, "-frames:v", "1", "-q:v", "3", first])
+    if not os.path.exists(sheet):
+        return []
+    user = (f"Look at two pictures of a finished 9:16 sermon clip: {first} (frame 0) and {sheet} (one frame every {every:.0f} s, "
+            "time in yellow). Use the Read tool on both. Check: the preacher's face is in frame and not cut off; no text "
+            "(headline bar, subtitles, logo) covers a face; the headline on the bar is readable at frame 0; no frame shows the "
+            "wrong person framed on their own while the preacher speaks, a black or white flash, or another channel's logo. "
+            "Report only real problems, with the time.")
+    os.environ["BRAIN_CWD"] = WORK
+    try:
+        ans = c.claude(c.scrub(c.prompt("look")), user, LOOK_SCHEMA, tools="Read", max_turns=6, label="look")
+    finally:
+        os.environ.pop("BRAIN_CWD", None)
+    return [] if ans.get("ok") else ans.get("problems", [])
+
+
+# ---------- 8. captions ----------
+
+CAP_SCHEMA = {"type": "object", "required": ["youtube_title", "youtube", "instagram", "tiktok", "facebook", "x"],
+              "properties": {k: {"type": "string"} for k in ["youtube_title", "youtube", "instagram", "tiktok", "facebook", "x"]}}
+
+
+def captions(spec, words, pay, m):
+    pre = pay.get("preacher") or {}
+    user = (f"Headline on screen: {spec['headline']}\nPreacher: {spec['label']}\nChurch: {pre.get('church', '')}\n"
+            f"Verified handles (use only these, each only on its own platform): {json.dumps(pre.get('handles') or {}, ensure_ascii=False)}\n"
+            f"What the clip says (subtitles): {' '.join(w['text'] for w in words)}\n")
+    return c.brain(c.scrub(c.prompt("captions")), user, CAP_SCHEMA, label="captions",
+                   check=lambda a: ([] if len(a["youtube_title"]) <= 100 else ["youtube_title over 100 characters"])
+                   + ([] if a["instagram"].count("#") <= 5 else ["instagram: at most 5 hashtags"])
+                   + ([] if a["tiktok"].count("#") <= 5 else ["tiktok: at most 5 hashtags"])
+                   + ([] if a["x"].count("#") == 0 else ["x: no hashtags"]))
+
+
+# ---------- main ----------
+
+def main():
+    pay = c.job()
+    vid, mo = pay["video"], pay["moment"]
+    fmt = mo.get("format", "short")
+    clip_id = pay.get("clip")
+    os.makedirs(os.path.join(WORK, "sections"), exist_ok=True)
+    os.makedirs(os.path.join(SERMON, "clips"), exist_ok=True)
+    c.report("progress", clip=clip_id, note="started")
+    with c.Step("youtube info"):
+        m = pay.get("meta") or {}
+        if not m.get("title"):
+            m = c.meta(vid)
+    a = max(0.0, float(mo["start_s"]) - PAD)
+    b = float(mo["end_s"]) + PAD
+    if m.get("duration"):
+        b = min(b, float(m["duration"]))
+    sec = os.path.join(WORK, "sections", f"sec_{int(a)}.mp4")
+    live = pay.get("live")
+    timing_whisper = False
+    with c.Step("section"):
+        if live and section_live(vid, live, sec):
+            timing_whisper = True
+            a = int(live["sq_from"]) * float(live["seg"])
+        else:
+            section_vod(vid, a, b, sec)
+    sec_len = duration(sec)
+    cap = None if timing_whisper else c.captions(vid, WORK)
+    with c.Step("whisper"):
+        sys.path.insert(0, os.path.join(CL, "core"))
+        import x_formatter as xf
+        vocab = ", ".join(filter(None, [(pay.get("preacher") or {}).get("label"), m.get("channel")] + (pay.get("names") or [])))[:600]
+        xf.transcribe(whisper(), sec, sec[:-4] + ".words.json", vocab, context=True)
+    words = json.load(open(sec[:-4] + ".words.json", encoding="utf-8"))["words"]
+    words = [w for w in words if w["text"].strip()]
+    if len(words) < 30:
+        raise RuntimeError(f"Whisper heard only {len(words)} words in the section (music, silence or the wrong audio track?)")
+    ph = phrases(words)
+    yt_abs = c.caption_words(cap) if cap else []
+    off = clock_offset(words, yt_abs, a) if yt_abs else a     # section time = YouTube time - off (the download starts on a keyframe)
+    yt = [(t - off, w) for t, w in yt_abs]
+    yt_text = c.transcript([(t, w) for t, w in yt if 0 <= t <= sec_len], every=10) if yt else ""
+    examples = pay.get("examples") or c.playbook_file("examples.json", []) or []
+    system = c.scrub(c.prompt("cut")).replace("{rules}", c.scrub(c.playbook_file("rules/house.md", "")))
+    if pay.get("rules"):
+        system += "\n\nRules learned from the editor's reviews (follow them):\n- " + "\n- ".join(pay["rules"])
+    try:
+        with c.Step("cut plan"):
+            plan = c.brain(system, plan_user(pay, m, ph, yt_text, examples), CUT_SCHEMA, check=check_plan(ph, fmt), label="cut plan")
+        env = envelope(sec)
+        ranges, hold = snap(words, ph, plan, env, sec_len)
+        mono = []
+        if plan.get("mono_first") and len(ranges) > 1:
+            mono = [[0, round(ranges[0][1] - ranges[0][0], 2)]]
+        n_lines = len(plan["hook_lines"])
+        key = re.sub(r"[^\w'’-]", "", plan.get("hook_key") or "").lower()
+        spec = {"name": NAME, "source": f"work/sections/sec_{int(a)}.mp4", "source_offset": round(off, 3),
+                "timestamps": [[ts(x), ts(y)] for x, y in ranges], "headline": plan["headline"], "hook_lines": plan["hook_lines"],
+                "hook_key": [key] if key else [], "label": plan["label"], "credit": "",
+                "framing": {}, "scripture": [], "mono": mono, "fixes": [], "topbar": {"h": 625, "scale": 1.0, "src_y": 150},
+                "hook_y": 290, "label_y": 292 + 96 * n_lines, "logo_boxes": [], "hold": hold,
+                "end_card": {"question": plan["end_line"]}, "loop_seam": True}
+        if timing_whisper:
+            spec["timing"] = "whisper"
+        manifest = {"vocabulary": vocab, "snippets": [spec]}
+        json.dump(manifest, open(os.path.join(SERMON, "snippets.json"), "w", encoding="utf-8"), indent=1, ensure_ascii=False)
+        json.dump({"id": vid, "title": m.get("title"), "channel": m.get("channel")}, open(os.path.join(SERMON, "episode.json"), "w", encoding="utf-8"))
+        with c.Step("cut"):
+            r = sh([sys.executable, PM, "cut", SERMON, NAME], cwd=CL, timeout=1800)
+            if r.returncode != 0:
+                raise RuntimeError("cut failed: " + (r.stdout + r.stderr)[-600:])
+            warns = [l.strip() for l in r.stdout.splitlines() if "WARN" in l]
+            r = sh([sys.executable, PM, "words", SERMON, NAME], cwd=CL, timeout=600)
+            if r.returncode != 0:
+                raise RuntimeError("words failed: " + (r.stdout + r.stderr)[-600:])
+        cw = json.load(open(os.path.join(WORK, NAME + ".words.json"), encoding="utf-8"))
+        # YouTube's words in clip time, range by range (the same mapping pm_clip uses)
+        yt_clip, clip_t = [], 0.0
+        for x, y in ranges:
+            yt_clip += [{"text": w, "start": clip_t + t - x} for t, w in yt if x - 0.05 <= t < y - 0.1]
+            clip_t += y - x
+        with c.Step("proofread"):
+            fixed, flags, n_fix, n_issue = proofread(cw["words"], yt_clip, pay.get("names") or [], plan["label"])
+        json.dump({"clip": NAME + "_cut.mp4", "proofread": True, "source": cw.get("source"), "words": fixed},
+                  open(os.path.join(WORK, NAME + ".final.json"), "w", encoding="utf-8"), indent=1, ensure_ascii=False)
+        with c.Step("frame"):
+            fit, tb, n_shots = frame_and_fit(spec)
+            spec["framing"]["fit_shots"] = fit
+            spec["topbar"] = tb
+            json.dump(manifest, open(os.path.join(SERMON, "snippets.json"), "w", encoding="utf-8"), indent=1, ensure_ascii=False)
+            os.utime(os.path.join(WORK, NAME + ".track.npz"))
+        with c.Step("render"):
+            r = sh([sys.executable, PM, "render", SERMON, NAME], cwd=CL, timeout=3600, env=dict(os.environ, DO_NOT_TRACK="1"))
+            out = os.path.join(SERMON, "clips", NAME + ".mp4")
+            if r.returncode != 0 or not os.path.exists(out):
+                raise RuntimeError("render failed: " + (r.stdout + r.stderr)[-900:])
+            done = [l for l in r.stdout.splitlines() if l.startswith(("DONE", "CHECK"))]
+        with c.Step("checks"):
+            checks = {"render": (done[-1] if done else "?").split("|", 1)[-1].strip()}
+            probe = os.path.join(WORK, "lang.wav")
+            sh(["ffmpeg", "-y", "-v", "error", "-i", out, "-t", "12", "-ac", "1", "-ar", "16000", probe])
+            _, info = whisper().transcribe(probe, beam_size=1)
+            checks["language"] = f"{info.language} {info.language_probability:.2f}"
+            if info.language != "en":
+                flags.append({"t": 0, "text": "", "why": f"the first 12 s sound like '{info.language}', not English: check the audio track"})
+            checks["seconds"] = round(duration(out), 1)
+            checks["mb"] = round(os.path.getsize(out) / 1e6, 1)
+            checks["cut_warnings"] = warns[:6]
+        problems = []
+        with c.Step("look"):
+            try:
+                problems = look(out)
+            except c.PlanLimit:
+                raise
+            except Exception as e:  # noqa: BLE001  (a failed look is reported, it never blocks the clip)
+                problems = [{"t": 0, "what": f"the picture check did not run ({type(e).__name__})"}]
+        with c.Step("captions"):
+            caps = captions(spec, fixed, pay, m)
+    except c.PlanLimit as e:
+        c.limit_wait(e)
+    send = out
+    if os.path.getsize(out) > 49.5e6:                     # Telegram's bot upload limit: a phone copy that fits
+        send = os.path.join(WORK, "clip_tg.mp4")
+        kbps = int(48e6 * 8 / max(1.0, duration(out)) / 1000) - 200
+        sh(["ffmpeg", "-y", "-v", "error", "-i", out, "-c:v", "libx264", "-preset", "medium", "-b:v", f"{kbps}k", "-maxrate",
+            f"{kbps}k", "-bufsize", f"{2 * kbps}k", "-c:a", "copy", "-movflags", "+faststart", send], timeout=1800)
+    mins = sum(s["s"] for s in c.STEPS) / 60
+    flag_lines = [f"🎧 {f['t']:.0f}s: {c.esc(f['why'])}" + (f" (<i>{c.esc(f['text'])}</i>)" if f.get("text") else "") for f in flags[:6]]
+    flag_lines += [f"👀 {p['t']:.0f}s: {c.esc(p['what'])}" for p in problems[:4]]
+    cap_text = (f"🎬 <b>{c.esc(plan['headline'])}</b>\n{c.esc(plan['label'])} · {checks['seconds']:.0f} s\n\n"
+                + ("<b>Check these:</b>\n" + "\n".join(flag_lines) + "\n\n" if flag_lines else "")
+                + "👉 ✅ if it's good, or <b>reply to this video</b> with a note and I'll fix it.")[:1024]
+    kb = {"inline_keyboard": [[{"text": "✅ Approve", "callback_data": f"ok:{clip_id}"},
+                               {"text": "✏️ Note", "callback_data": f"note:{clip_id}"},
+                               {"text": "🗑 Drop", "callback_data": f"drop:{clip_id}"}]]}
+    with c.Step("telegram"):
+        with open(send, "rb") as f:
+            msg = c.tg("sendVideo", files={"video": f}, chat_id=c.TG_CHAT, caption=cap_text, parse_mode="HTML",
+                       supports_streaming="true", width=1080, height=1920, duration=int(checks["seconds"]), reply_markup=kb)
+    prev = {"ranges_source": [[round(x + a, 2), round(y + a, 2)] for x, y in ranges],
+            "ranges_text": [" ".join(w["text"] for w in words if x <= w["start"] < y)[:400] for x, y in ranges],
+            "headline": plan["headline"], "hook_lines": plan["hook_lines"], "end_line": plan["end_line"], "label": plan["label"],
+            "mono_first": plan.get("mono_first")}
+    c.report("clip_ready", clip=clip_id, message_id=msg["message_id"], file_id=(msg.get("video") or {}).get("file_id"),
+             spec=spec, plan=prev, captions=caps, flags=flags, look=problems, checks=checks, rule=plan.get("rule") or "",
+             proofread={"issues": n_issue, "fixed": n_fix}, shots=n_shots, minutes=round(mins, 1), usage=c.USAGE,
+             why=plan.get("why"), plan_flags=plan.get("flags") or [])
+    c.log("clip sent")
+
+
+if __name__ == "__main__":
+    c.guarded(main)

@@ -1,0 +1,55 @@
+# Daily traction snapshot (replaces the Windows task "PortionMedia Traction Snapshot", 9:30 PM WAT = 20:30 UTC).
+# Numbers go to the private data repo (traction/), a one-line result goes to the studio bot. Logs print counts only.
+name: jobs-traction
+on:
+  schedule:
+    - cron: "30 20 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: data-write
+  cancel-in-progress: false
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: studio/jobs
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.DATA_REPO }}
+          token: ${{ secrets.DATA_PAT }}
+          path: data
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+      - name: yt-dlp
+        run: python -m pip install -q "yt-dlp[default]" && yt-dlp --version
+      - name: Snapshot
+        env:
+          DATA_DIR: ${{ github.workspace }}/data
+          YT_COOKIES: ${{ secrets.YT_COOKIES }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+          RUNNER_SECRET: ${{ secrets.RUNNER_SECRET }}
+        run: python studio/jobs/traction_snapshot.py
+      - name: Save the numbers
+        if: always()
+        working-directory: data
+        run: |
+          git config user.name "studio"
+          git config user.email "94526560+AyoVictour@users.noreply.github.com"
+          git add -A
+          git diff --cached --quiet && { echo "nothing new"; exit 0; }
+          git commit -qm "Traction snapshot $(date -u +%F)"
+          for i in 1 2 3; do git pull -q --rebase && git push -q && break; sleep 5; done
