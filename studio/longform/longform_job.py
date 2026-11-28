@@ -99,7 +99,7 @@ def sh(cmd, **kw):
 
 def proofread(words, vocab, chunk=450):
     """Sonnet reads the Whisper words in chunks and returns only the words that are clearly wrong (names, scripture, mishearings).
-    Code checks: indices exist, one word becomes one token of at most 24 characters, no more than 8% of a chunk changes."""
+    Code checks: indices exist, a word becomes one token of at most 24 characters (or nothing), no more than 8% of a chunk changes."""
     fixed = [dict(w) for w in words]
     changes = 0
     for a in range(0, len(words), chunk):
@@ -117,7 +117,7 @@ def proofread(words, vocab, chunk=450):
             log(f"proofread chunk {a // chunk + 1}: skipped ({type(e).__name__}: {str(e)[:140]})")
             continue
         ok = [f for f in fixes if isinstance(f, dict) and isinstance(f.get("i"), int) and a <= f["i"] < a + len(part)
-              and isinstance(f.get("text"), str) and 0 < len(f["text"]) <= 24 and " " not in f["text"].strip()]
+              and isinstance(f.get("text"), str) and len(f["text"]) <= 24 and " " not in f["text"].strip()]
         if len(ok) > 0.08 * len(part):
             log(f"proofread chunk {a // chunk + 1}: too many changes, dropped")
             continue
@@ -125,9 +125,10 @@ def proofread(words, vocab, chunk=450):
             w = fixed[f["i"]]
             lead = re.match(r"^\W*", w["text"]).group(0)
             tail = re.search(r"\W*$", w["text"]).group(0)
-            w["text"] = lead + f["text"].strip(".,?!:;\"'") + tail
+            new = f["text"].strip(".,?!:;\"'")
+            w["text"] = (lead + new + tail) if new else ""
             changes += 1
-    return fixed, changes
+    return [w for w in fixed if w["text"]], changes             # an emptied word is dropped; the others keep their own times
 
 
 # ---------- the job ----------
