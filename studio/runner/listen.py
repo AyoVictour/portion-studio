@@ -31,6 +31,8 @@ CHUNK_S = 360              # Whisper every 6 minutes of new audio
 BACK_S = 20 * 60           # start 20 minutes before the live edge; the brain reads the last 20 minutes
 HANDOVER_S = 5 * 3600 + 35 * 60
 HOT_MIN = 7.5
+READ_OUT = re.compile(r"\b(reading|read out|read by|reads?)\b[^.;]{0,40}\b(testimon\w*|letter|slide|message from)\b"
+                      r"|\b(testimon\w*|letter)\b[^.;]{0,30}\b(read out|read by|being read)\b", re.I)
 
 HOT_SCHEMA = {"type": "object", "required": ["moments"], "properties": {"moments": {"type": "array", "maxItems": 3, "items": {
     "type": "object", "required": ["from", "to", "hook_phrase", "hook_quote", "why", "speaker", "headline", "score"],
@@ -297,6 +299,10 @@ def main():
                 continue
             for m in sorted(ans["moments"], key=lambda m: -m["score"]):
                 if m["score"] < HOT_MIN:
+                    continue
+                # 28 Nov: a testimony read out by the MC is a text slide on screen (no face, logos, phone numbers)
+                if READ_OUT.search(f"{m['speaker']} {m['why']}"):
+                    c.log("skipped a read-out testimony")
                     continue
                 a, b = ph[m["from"]]["start"] - 1.0, ph[m["to"]]["end"] + 2.0
                 if any(min(b, y) - max(a, x) > 0.4 * (b - a) for x, y in sent):
