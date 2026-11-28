@@ -11,7 +11,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          sparse-checkout: studio/jobs
+          sparse-checkout: |
+            studio/jobs
+            studio/longform/tg_upload.py
       - name: Make a 45 MB test video
         run: |
           sudo apt-get -qq update && sudo apt-get -qq install -y --no-install-recommends ffmpeg > /dev/null
@@ -22,3 +24,14 @@ jobs:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: python3 -c "import sys; sys.path.insert(0,'studio/jobs'); import common; sys.exit(0 if common.telegram('', file_path='test.mp4', caption='Test of the long-form delivery (a synthetic video). Ignore.') else 1)"
+      - name: Send a big one over Telegram's app protocol (120 MB)
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+        run: |
+          ffmpeg -v error -f lavfi -i "testsrc2=size=1280x720:rate=30" -f lavfi -i "sine=frequency=330" -t 100 -c:v libx264 -b:v 9500k -c:a aac -b:a 96k -movflags +faststart big.mp4
+          ls -l big.mp4 | awk '{print $5/1e6 " MB"}'
+          python3 -m pip install -q telethon
+          python3 studio/longform/tg_upload.py big.mp4 "Test of the full-size upload (a synthetic video). Ignore." && echo "full-size upload: sent"
