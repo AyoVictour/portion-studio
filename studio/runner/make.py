@@ -82,7 +82,13 @@ def section_live(vid, live, out):
     """Build the section from the live stream's own numbered pieces (event mode: no waiting for the replay)."""
     fmt = "137+140/299+140/136+140/298+140/bv*[height<=1080]+140"
     for attempt in range(4):
-        rc, o, err = c.ytdlp(["--live-from-start", "-f", fmt, "--print", "urls", "--", vid], timeout=180)
+        rc, o, err = c.ytdlp(["--live-from-start", "-f", fmt, "--print", "LS %(live_status)s", "--print", "urls", "--", vid], timeout=180)
+        status = next((l[3:].strip() for l in o.splitlines() if l.startswith("LS ")), "")
+        if status and status not in ("is_live", "post_live"):
+            # 28 Nov: for an ended live YouTube gives the replay's plain file addresses, where "&sq=N" means nothing
+            # (each "piece" was a slice of the whole file): only a running (or just-ended) live has numbered pieces
+            c.log("not live any more: using the replay")
+            return False
         urls = [l for l in o.splitlines() if l.startswith("http")]
         if len(urls) >= 2:
             break
