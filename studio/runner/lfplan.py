@@ -257,7 +257,8 @@ def main():
         t = ranges[0][0] if k == 0 else range_start_for(ch["at"])
         if chapters and t <= chapters[-1][0]:
             continue
-        chapters.append([t, f"{len(chapters) + 1}. {ch['title'].strip()}"])
+        title = re.sub(r"^\s*(\d+\s*[.):-]\s*)+", "", ch["title"]).strip()      # the brain may number them too ("2. 1. Is he...")
+        chapters.append([t, f"{len(chapters) + 1}. {title}"])
     body_s = sum(y - x for x, y in ranges)
     hook_s = sum(y - x for x, y in hook)
     name = pay.get("name") or slug(p["title"].split("|")[0])

@@ -543,7 +543,8 @@ def main():
             mono = [[0, round(ranges[0][1] - ranges[0][0], 2)]]
         n_lines = len(plan["hook_lines"])
         key = re.sub(r"[^\w'’-]", "", plan.get("hook_key") or "").lower()
-        spec = {"name": NAME, "source": f"work/sections/sec_{int(a)}.mp4", "source_offset": round(off, 3),
+        # the file's own name: for a live, `a` moves to the first piece's position after the file is named (28 Nov)
+        spec = {"name": NAME, "source": "work/sections/" + os.path.basename(sec), "source_offset": round(off, 3),
                 "timestamps": [[ts(x), ts(y)] for x, y in ranges], "headline": plan["headline"], "hook_lines": plan["hook_lines"],
                 "hook_key": [key] if key else [], "label": plan["label"], "credit": "",
                 "framing": {}, "scripture": [], "mono": mono, "fixes": [], "topbar": {"h": 625, "scale": 1.0, "src_y": 150},
