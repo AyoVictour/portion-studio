@@ -427,6 +427,24 @@ def captions(spec, words, pay, m):
                    + ([] if a["x"].count("#") == 0 else ["x: no hashtags"]))
 
 
+def template_captions(spec, pay):
+    """Captions without the writing helper (the house template): headline, credit, verified handles, brand line, hashtags."""
+    pre = pay.get("preacher") or {}
+    name = spec["label"].split("·")[-1].strip()
+    church = pre.get("church") or ""
+    h = pre.get("handles") or {}
+    credit = f"🎤 {name}" + (f" · {church}" if church else "")
+    tag = "#" + re.sub(r"[^A-Za-z]", "", name.split(" ", 1)[-1] if " " in name else name)
+    five = f"{tag} #Sermon #Faith #Jesus #Christian"
+    base = f"{spec['headline']}\n\nFrom {name}'s sermon."
+    return {"youtube_title": f"{spec['headline']} | {name}"[:100],
+            "youtube": f"{base}\n\n{credit}{(' ' + h['YouTube']) if h.get('YouTube') else ''}\n\nSubscribe to Portion Media for a daily portion of the Word.\n\n{tag} #Sermon #Faith",
+            "instagram": f"{base}\n\n{credit}{(' ' + h['IG']) if h.get('IG') else ''}\n\nFollow Portion Media for a daily portion of the Word.\n\n{five}",
+            "tiktok": f"{base}\n\n{credit}{(' ' + h['TikTok']) if h.get('TikTok') else ''}\n\nFollow Portion Media for a daily portion of the Word.\n\n{five}",
+            "facebook": f"{base}\n\n{credit}\n\nFollow Portion Media for a daily portion of the Word.",
+            "x": f"{spec['headline']}\n\n{name}{(' ' + h['X']) if h.get('X') else ''}"}
+
+
 # ---------- main ----------
 
 def main():
@@ -441,6 +459,11 @@ def main():
         m = pay.get("meta") or {}
         if not m.get("title"):
             m = c.meta(vid)
+    if not pay.get("preacher"):
+        chans = (c.playbook_file("channels.json", {}) or {}).get("channels", [])
+        cid, cname = m.get("channel_id") or "", (m.get("channel") or "").lower()
+        pay["preacher"] = next((x for x in chans if (cid and cid in x["url"]) or x["name"].lower() == cname
+                                or x["label"].lower() == cname or x["label"].lower() in cname), None)
     a = max(0.0, float(mo["start_s"]) - PAD)
     b = float(mo["end_s"]) + PAD
     if m.get("duration"):
@@ -536,18 +559,23 @@ def main():
             checks["seconds"] = round(duration(out), 1)
             checks["mb"] = round(os.path.getsize(out) / 1e6, 1)
             checks["cut_warnings"] = warns[:6]
-        problems = []
-        with c.Step("look"):
-            try:
-                problems = look(out)
-            except c.PlanLimit:
-                raise
-            except Exception as e:  # noqa: BLE001  (a failed look is reported, it never blocks the clip)
-                problems = [{"t": 0, "what": f"the picture check did not run ({type(e).__name__})"}]
-        with c.Step("captions"):
-            caps = captions(spec, fixed, pay, m)
     except c.PlanLimit as e:
         c.limit_wait(e)
+    # The clip is made. From here a refused or failed writing step never throws it away (28 Nov: a limit at the
+    # picture check lost a finished render): the picture check is skipped with a note, captions fall back to the template.
+    problems = []
+    with c.Step("look"):
+        try:
+            problems = look(out)
+        except Exception as e:  # noqa: BLE001
+            why = "the writing helper was at its limit" if isinstance(e, c.PlanLimit) else type(e).__name__
+            problems = [{"t": 0, "what": f"the picture check didn't run ({why}): look at the framing yourself"}]
+    with c.Step("captions"):
+        try:
+            caps = captions(spec, fixed, pay, m)
+        except Exception as e:  # noqa: BLE001
+            caps = template_captions(spec, pay)
+            caps["_note"] = f"template captions ({type(e).__name__})"
     send = out
     if os.path.getsize(out) > 49.5e6:                     # Telegram's bot upload limit: a phone copy that fits
         send = os.path.join(WORK, "clip_tg.mp4")
