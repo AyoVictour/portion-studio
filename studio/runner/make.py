@@ -101,8 +101,17 @@ def section_live(vid, live, out):
             with open(cfg, "w") as f:
                 for n in need:
                     f.write(f'url = "{url}&sq={n}"\noutput = "{os.path.join(d, kind, str(n) + ".m4s").replace(os.sep, "/")}"\n')
-            sh(["curl", "-sL", "--fail", "--remove-on-error", "--parallel", "--parallel-max", "8", "--max-time", "60",
-                "--retry", "3", "--retry-delay", "2", "-K", cfg], timeout=900)
+            try:
+                sh(["curl", "-sL", "--fail", "--remove-on-error", "--parallel", "--parallel-max", "8", "--max-time", "60",
+                    "--retry", "2", "--retry-delay", "2", "-K", cfg], timeout=240)
+            except subprocess.TimeoutExpired:
+                pass
+        have = sum(os.path.exists(os.path.join(d, kind, f"{n}.m4s")) for n in nums)
+        if have < 0.95 * len(nums):
+            # 28 Nov: an ended live's pieces were slow or gone and the job died after 15 min; the replay is the way then
+            c.log(f"live pieces: only {have} of {len(nums)}, using the replay")
+            shutil.rmtree(d, ignore_errors=True)
+            return False
         with open(os.path.join(d, kind + ".mp4"), "wb") as f:
             for n in nums:
                 p = os.path.join(d, kind, f"{n}.m4s")
