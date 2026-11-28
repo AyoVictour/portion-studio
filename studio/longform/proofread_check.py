@@ -15,6 +15,9 @@ text = ("so the man of god opened to habba cook chapter two and said write the v
 words = [{"text": w, "start": i * 0.4, "end": i * 0.4 + 0.3} for i, w in enumerate(text.split())]
 fixed, n = lj.proofread(words, "Habakkuk, Pastor Bolaji")
 print("changes:", n)
-print("before:", " ".join(w["text"] for w in words[:22]))
-print("after: ", " ".join(w["text"] for w in fixed[:20]))
+import difflib
+a, b = [w["text"] for w in words], [w["text"] for w in fixed]
+for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+    if op != "equal":
+        print("  ", " ".join(a[i1:i2]), "=>", " ".join(b[j1:j2]) or "(removed)")
 sys.exit(0 if n >= 1 else 1)
