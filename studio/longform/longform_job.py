@@ -114,7 +114,7 @@ def proofread(words, vocab, chunk=450):
             ans = claude(q, model="sonnet", max_turns=1, timeout=300)
             fixes = json.loads(re.search(r"\[.*\]", ans, re.S).group(0))
         except Exception as e:  # noqa: BLE001
-            log(f"proofread chunk {a // chunk + 1}: skipped ({type(e).__name__})")
+            log(f"proofread chunk {a // chunk + 1}: skipped ({type(e).__name__}: {str(e)[:140]})")
             continue
         ok = [f for f in fixes if isinstance(f, dict) and isinstance(f.get("i"), int) and a <= f["i"] < a + len(part)
               and isinstance(f.get("text"), str) and 0 < len(f["text"]) <= 24 and " " not in f["text"].strip()]

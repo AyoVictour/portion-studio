@@ -1,0 +1,29 @@
+# Quick check (1-2 minutes) that the long-form proofread step reaches Sonnet and fixes planted mishearings in an invented sentence.
+name: longform-proofread
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: |
+            studio/jobs
+            studio/longform
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+      - run: npm install -g @anthropic-ai/claude-code > /dev/null
+      - name: Proofread check
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          DISABLE_TELEMETRY: "1"
+          DISABLE_AUTOUPDATER: "1"
+        run: python studio/longform/proofread_check.py
