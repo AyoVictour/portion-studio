@@ -1,0 +1,12 @@
+{
+ "note": "Handle row at the bottom of every clip (decisions.md 2026-09-25). Each upload shows only its own platform; 'share' (WhatsApp/Telegram) shows the grouped row. Add 'facebook' to the @portionmedia group once the Page username is confirmed as portionmedia. Icons: brand/icons/*_white_480.png (Simple Icons 16.32.0, CC0; swap for the platforms' own brand-kit files when convenient).",
+ "variants": {
+  "tiktok":    [{"icons": ["tiktok"], "handle": "@portionmedia"}],
+  "instagram": [{"icons": ["instagram"], "handle": "@portionmediahq"}],
+  "facebook":  [{"icons": ["facebook"], "handle": "Portion Media"}],
+  "youtube":   [{"icons": ["youtube"], "handle": "@portionmedia"}],
+  "x":         [{"icons": ["x"], "handle": "@PortionMedia"}],
+  "share":     [{"icons": ["tiktok", "youtube", "x"], "handle": "@portionmedia"},
+                {"icons": ["instagram"], "handle": "@portionmediahq"}]
+ }
+}

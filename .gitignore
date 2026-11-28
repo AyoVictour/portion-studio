@@ -1,0 +1,31 @@
+# PUBLIC repo (AyoVictour/portion-studio): only pipeline code and brand assets go here.
+# Never: docs with names, sermons, renders, test data, keys, the channel list, prompts (those live in the private playbook repo).
+/PLAN.md
+/STATE.md
+/EVENTS.md
+/CHAT_LOG.md
+/test_data/
+/out/
+/work/
+/.secrets/
+/local/
+/brain/
+/worker/
+/playbook/
+/save_*.ps1
+/sync_contentlab.py
+__pycache__/
+node_modules/
+*.pyc
+*.mp4
+*.m4a
+*.m4s
+*.wav
+*.mp3
+*.webm
+*.part
+*.log
+cookies*.txt
+*.env
+# brand assets are code here (the sonic logo is a .wav)
+!/studio/cl/projects/portion_media/brand/**

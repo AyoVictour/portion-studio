@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=__W__, height=__H__">
+<title>Portion Media hook bar</title>
+<!-- Template for pm_clip.hook_bar(): the __TOKENS__ are filled per clip. Built from the 2026-10-09 motion pilot
+     (tech/motion_pilot), which the editor picked over the static ASS hook. FIRST-FRAME RULE (the editor 2026-10-09):
+     previews and fast scrollers see frame 0, so the hook and the name are complete and readable from the first
+     frame; the motion only decorates them. -->
+<script src="gsap.min.js"></script>
+<style>
+  @font-face { font-family: Figtree; src: url(Figtree-ExtraBold.ttf) format("truetype"); font-weight: 800; }
+  @font-face { font-family: Figtree; src: url(Figtree-SemiBold.ttf) format("truetype"); font-weight: 600; }
+  :root { --heartwood: #0F1A17; --gilt: #E3A93B; --linen: #EEF0EA; --water: #3E8A8C; }
+  html, body { margin: 0; background: var(--heartwood); }
+  #root { position: relative; width: __W__px; height: __H__px; overflow: hidden; background: var(--heartwood); font-family: Figtree, sans-serif; }
+
+  /* growth rings / ripples behind the hook (brand motif) */
+  .rings { position: absolute; left: __CX__px; top: __CY__px; width: 0; height: 0; }
+  .ring { position: absolute; border: 2px solid var(--water); border-radius: 50%; display: block; }
+
+  /* hook: the same place and size as the ASS hook it replaces (top-anchored, Figtree ExtraBold, centred) */
+  .hook { position: absolute; left: 0; right: 0; top: __HOOK_TOP__px; text-align: center; color: var(--linen);
+          font-weight: 800; font-size: __HOOK_SIZE__px; line-height: __LINE_H__px; letter-spacing: -0.005em;
+          transform-origin: __CX__px __HOOK_MID__px; }
+  .line { display: block; padding: 0 0 6px; margin-bottom: -6px; }
+  .w { display: inline-block; text-shadow: 0 3px 6px rgba(0,0,0,.35); }
+  .w.key { position: relative; color: var(--gilt); }
+  .uline { position: absolute; left: 2px; right: 2px; bottom: 4px; height: 5px; border-radius: 3px; background: var(--gilt); transform-origin: left center; display: block; }
+
+  /* name: Gilt tracked caps between two short rules that draw outward */
+  .label { position: absolute; left: 0; right: 0; top: __LABEL_TOP__px; height: 40px; display: flex; align-items: center; justify-content: center; gap: 22px; }
+  .name { color: var(--gilt); font-weight: 600; font-size: __LABEL_SIZE__px; letter-spacing: 0.09em; text-transform: uppercase; display: inline-block; white-space: pre; }
+  .ch { display: inline-block; }
+  .rule { display: block; width: 46px; height: 3px; background: var(--gilt); border-radius: 2px; }
+  .rule.l { transform-origin: right center; }
+  .rule.r { transform-origin: left center; }
+</style>
+</head>
+<body>
+<div id="root" data-composition-id="main" data-start="0" data-width="__W__" data-height="__H__" data-duration="4">
+  <div class="rings" id="rings"></div>
+  <div class="hook" id="hook">__HOOK_HTML__</div>
+  <div class="label">
+    <span class="rule l" id="ruleL"></span>
+    <span class="name" id="name">__LABEL__</span>
+    <span class="rule r" id="ruleR"></span>
+  </div>
+</div>
+<script>
+  const rings = document.getElementById("rings");
+  [90, 170, 260, 360, 470, 590].forEach((r) => {
+    const el = document.createElement("span");
+    el.className = "ring";
+    Object.assign(el.style, { width: 2 * r + "px", height: 2 * r + "px", left: -r + "px", top: -r + "px" });
+    rings.appendChild(el);
+  });
+  // the name, one span per letter, so it can tighten with transforms (letter-spacing tweens snap to pixels)
+  const nameEl = document.getElementById("name");
+  nameEl.innerHTML = [...nameEl.textContent].map((c) => `<span class="ch">${c}</span>`).join("");
+
+  document.fonts.ready.then(() => {
+    const tl = gsap.timeline({ paused: true });
+    const ringEls = gsap.utils.toArray(".ring");
+    tl.fromTo(ringEls, { scale: 0.55, opacity: 0 },
+      { scale: 1, opacity: (i) => 0.34 - i * 0.04, duration: 1.4, ease: "power2.out", stagger: 0.07 }, 0);
+    tl.to(ringEls, { opacity: (i) => 0.13 - i * 0.015, duration: 1.2, ease: "sine.inOut" }, 1.5);
+
+    // hook: complete at frame 0; a gentle settle, like a slow camera push that lands
+    tl.fromTo("#hook", { scale: 1.045 }, { scale: 1, duration: 1.1, ease: "power2.out" }, 0);
+    // the key image (if the clip names one) gets a Gilt underline that draws once the line has settled
+    const ul = gsap.utils.toArray(".uline");
+    if (ul.length) tl.fromTo(ul, { scaleX: 0 }, { scaleX: 1, duration: 0.5, ease: "power2.inOut", stagger: 0.12 }, 0.55);
+
+    // name: readable at frame 0, it tightens from a slight spread while the rules draw outward
+    tl.fromTo(["#ruleL", "#ruleR"], { scaleX: 0 }, { scaleX: 1, duration: 0.6, ease: "power2.out" }, 0.25);
+    const chars = gsap.utils.toArray("#name .ch");
+    const mid = (chars.length - 1) / 2;
+    tl.from(chars, { x: (i) => (i - mid) * 3.5, duration: 0.9, ease: "power3.out" }, 0);
+
+    window.__timelines["main"] = tl;
+  });
+</script>
+</body>
+</html>
