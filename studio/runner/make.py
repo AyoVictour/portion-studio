@@ -130,7 +130,8 @@ def phrases(words, gap=0.32, most=14):
             out.append(cur)
             cur = []
         cur.append(i)
-        if re.search(r"[.?!]$", w["text"]) and len(cur) >= 3:
+        # every sentence end closes a phrase, even a short one ("9th." must not open the next sentence's phrase, 28 Nov)
+        if re.search(r"[.?!]$", w["text"]) and not re.fullmatch(r"(Mr|Mrs|Dr|St|Rev|Prof|Pst|Ps|No)\.", w["text"]):
             out.append(cur)
             cur = []
     if cur:
@@ -244,18 +245,21 @@ def snap(words, ph, plan, env, sec_len):
     for k, r in enumerate(rs):
         w0, w1 = ph[r["from"]]["w0"], ph[r["to"]]["w1"]
         t_in, t_out = words[w0]["start"], words[w1]["end"]
-        prev_end = words[w0 - 1]["end"] if w0 > 0 else 0.0
+        prev_start = words[w0 - 1]["start"] if w0 > 0 else 0.0
         next_start = words[w1 + 1]["start"] if w1 + 1 < len(words) else sec_len
-        lo = max(prev_end + 0.03, t_in - 0.45)
-        a = quietest(env, lo, max(lo + 0.02, t_in - 0.1)) if t_in - 0.1 > lo else max(prev_end + 0.02, t_in - 0.12)
+        next_end = words[w1 + 1]["end"] if w1 + 1 < len(words) else sec_len
+        # Whisper's word edges are approximate (late on plosives, early at ends): search a wide window and let the
+        # sound decide; the gap between two words is always quieter than either word (28 Nov: a start landed on sound)
+        lo = max(prev_start + 0.12, t_in - 0.6)
+        a = quietest(env, lo, max(lo + 0.02, t_in - 0.04))
         if k == len(rs) - 1:
             # the end: the pause or the congregation's response (amen, applause), up to 2.8 s, never the next sentence
             room = next_start - 0.08 - t_out
             b = t_out + max(0.3, min(2.8, room)) if room > 0.35 else quietest(env, t_out + 0.08, max(t_out + 0.1, next_start - 0.03))
             hold = round(max(0.0, 2.6 - (b - t_out)), 2)
         else:
-            hi = next_start - 0.05
-            b = quietest(env, t_out + 0.3, hi) if hi > t_out + 0.35 else quietest(env, t_out + 0.08, max(t_out + 0.1, hi))
+            hi = min(t_out + 0.8, max(next_start + 0.1, (next_start + next_end) / 2))
+            b = quietest(env, t_out + 0.3, hi) if next_start - t_out > 0.4 else quietest(env, t_out + 0.04, max(t_out + 0.1, hi))
         out.append([max(0.0, a), min(sec_len - 0.05, b)])
     return out, hold
 
@@ -284,8 +288,21 @@ def clock_offset(words, yt_abs, a):
 FIX_SCHEMA = {"type": "object", "required": ["decisions", "flags"], "properties": {
     "decisions": {"type": "array", "items": {"type": "object", "required": ["id", "text"],
                   "properties": {"id": {"type": "integer"}, "text": {"type": "string"}}}},
-    "flags": {"type": "array", "items": {"type": "object", "required": ["i", "why"],
-              "properties": {"i": {"type": "integer"}, "why": {"type": "string"}}}}}}
+    "flags": {"type": "array", "items": {"type": "object", "required": ["words", "why"],
+              "properties": {"words": {"type": "string"}, "why": {"type": "string"}}}}}}
+
+
+def locate(words, phrase):
+    """Index of the word where `phrase` (as it reads in the final subtitles) best matches, or 0."""
+    import difflib
+    q = [re.sub(r"[^\w']", "", x.lower()) for x in phrase.split()]
+    toks = [re.sub(r"[^\w']", "", w["text"].lower()) for w in words]
+    best, at = 0.0, 0
+    for i in range(0, max(1, len(toks) - len(q) + 1)):
+        r = difflib.SequenceMatcher(None, q, toks[i:i + len(q)], autojunk=False).ratio()
+        if r > best:
+            best, at = r, i
+    return at
 
 
 def proofread(words, yt_clip, names, label):
@@ -312,9 +329,11 @@ def proofread(words, yt_clip, names, label):
             "Places where YouTube's captions heard something else, or Whisper was unsure:\n"
             + ("\n".join(f"#{k} words [{it['i']}..{it['i'] + it['n'] - 1}] whisper: \"{it['whisper']}\" | youtube: \"{it['youtube']}\""
                          for k, it in enumerate(issues)) or "(none)")
-            + "\n\nFor every # give the final text for those words (copy Whisper's words if they are right; empty text "
-              "removes them). Then read the whole text once as sentences, for sense: list in `flags` any word index whose line "
-              "still makes no sense or that is Yoruba/Pidgin/Igbo (give the English meaning in `why`).")
+            + "\n\nFor every # give the final text for those words: Whisper's words when they make sense, YouTube's when "
+              "theirs make sense and Whisper's don't (no flag needed then), your best reading from both when the sense is "
+              "clear; empty text removes noise words never said. Then read the whole final text once as sentences: flag ONLY "
+              "lines that still make no sense after that, names you are unsure of, and Yoruba/Pidgin/Igbo words (give the "
+              "English meaning). In `words`, copy 3-8 words exactly as they read in the FINAL text, so the line can be found.")
     ans = c.brain(c.scrub(c.prompt("proofread")), user, FIX_SCHEMA,
                   check=lambda a: [] if all(0 <= d["id"] < len(issues) for d in a["decisions"]) else ["ids must be the # numbers"],
                   label="proofread")
@@ -335,9 +354,11 @@ def proofread(words, yt_clip, names, label):
         k = len(new)
         out[i:i + n] = [dict(seg[0], text=x, start=round(t0 + (t1 - t0) * j / k, 3), end=round(t0 + (t1 - t0) * (j + 1) / k, 3), p=1.0)
                         for j, x in enumerate(new)]
-    flags = [{"t": round(words[min(f["i"], len(words) - 1)]["start"], 1), "text": " ".join(w["text"] for w in words[max(0, f["i"] - 4):f["i"] + 5]),
-              "why": f["why"]} for f in ans["flags"] if 0 <= f["i"] < len(words)]
-    return out, flags, len(repl), len(issues)
+    flags = []
+    for f in ans["flags"][:8]:
+        i = locate(out, f["words"]) if out else 0
+        flags.append({"t": round(out[i]["start"], 1) if out else 0, "text": f["words"][:80], "why": f["why"]})
+    return out, sorted(flags, key=lambda f: f["t"]), len(repl), len(issues)
 
 
 # ---------- 6. framing ----------
