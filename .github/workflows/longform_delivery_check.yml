@@ -2,6 +2,10 @@
 name: longform-delivery-check
 on:
   workflow_dispatch:
+    inputs:
+      only_channel:
+        description: "yes = only the channel check (no test videos into the private chat)"
+        default: "no"
 permissions:
   contents: read
 jobs:
@@ -15,16 +19,19 @@ jobs:
             studio/jobs
             studio/longform/tg_upload.py
       - name: Make a 45 MB test video
+        if: inputs.only_channel != 'yes'
         run: |
           sudo apt-get -qq update && sudo apt-get -qq install -y --no-install-recommends ffmpeg > /dev/null
           ffmpeg -v error -f lavfi -i "testsrc2=size=854x480:rate=30" -f lavfi -i "sine=frequency=440" -t 100 -c:v libx264 -b:v 3600k -c:a aac -b:a 64k -movflags +faststart test.mp4
           ls -l test.mp4 | awk '{print $5/1e6 " MB"}'
       - name: Send
+        if: inputs.only_channel != 'yes'
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: python3 -c "import sys; sys.path.insert(0,'studio/jobs'); import common; sys.exit(0 if common.telegram('', file_path='test.mp4', caption='Test of the long-form delivery (a synthetic video). Ignore.') else 1)"
       - name: Send a big one over Telegram's app protocol (120 MB)
+        if: inputs.only_channel != 'yes'
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
@@ -35,3 +42,16 @@ jobs:
           ls -l big.mp4 | awk '{print $5/1e6 " MB"}'
           python3 -m pip install -q telethon
           python3 studio/longform/tg_upload.py big.mp4 "Test of the full-size upload (a synthetic video). Ignore." && echo "full-size upload: sent"
+      - name: Post a small one into the channel, then delete it
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_BANK_ID: ${{ secrets.TG_BANK_ID }}
+        run: |
+          ffmpeg -v error -f lavfi -i "testsrc2=size=640x360:rate=30" -t 5 -c:v libx264 -b:v 500k -pix_fmt yuv420p small.mp4
+          OUT=$(python3 studio/longform/tg_upload.py small.mp4 "Test post (deleted at once)." --to "$TG_BANK_ID")
+          MID=$(echo "$OUT" | awk '/message_id/ {print $2}')
+          echo "channel post: ${MID:+sent}"
+          curl -s "https://api.telegram.org/bot$TG_BOT_TOKEN/deleteMessage" -d "chat_id=$TG_BANK_ID" -d "message_id=$MID" | grep -q '"ok":true' && echo "channel post: deleted"

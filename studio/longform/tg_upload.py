@@ -32,9 +32,10 @@ async def send(path, caption, to=None):
             peer = (await client(GetChannelsRequest([InputChannel(int(str(to)[4:]), 0)]))).chats[0]
         else:
             peer = InputPeerUser(to, 0)
-        await client.send_file(peer, path, caption=caption[:1000], supports_streaming=True,
+        sent = await client.send_file(peer, path, caption=caption[:1000], supports_streaming=True,
                                thumb=thumb if os.path.exists(thumb) else None,
                                attributes=[DocumentAttributeVideo(duration=secs, w=w, h=h, supports_streaming=True)])
+        print("message_id", sent.id)
     finally:
         await client.disconnect()
 
