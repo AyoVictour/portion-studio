@@ -128,7 +128,7 @@ def main():
         telegram(msg)
         bot_job_result("algorithm_watch", {"text": brief[:3500], "specs_proposed": proposed})
     else:
-        print(msg)
+        log("no-send: brief not printed (public logs)")
 
 
 if __name__ == "__main__":

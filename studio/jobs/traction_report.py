@@ -144,7 +144,7 @@ def main():
         telegram(text)
         bot_job_result("weekly_report", {"text": text})
     else:
-        print(text)
+        log("no-send: report not printed (public logs)")
 
 
 if __name__ == "__main__":
