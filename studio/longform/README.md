@@ -24,5 +24,5 @@ or `failed` with `{reason, detail}`.
 ## Delivery
 Telegram's bot service stops at 50 MB, so the chat gets a review copy (854 px, under 46 MB), the three thumbnails and the chapters.
 The full 1280x720 file goes over Telegram's app protocol when `TG_API_ID` and `TG_API_HASH` are set as secrets (an app id and hash
-from my.telegram.org; the pair already made for Night School works). Without them the full file stays on the runner and is lost when it ends.
+from my.telegram.org; any existing pair works). Without them the full file stays on the runner and is lost when it ends.
 Public logs print step names and times only; nothing is stored as a run artifact.

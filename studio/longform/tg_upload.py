@@ -2,7 +2,7 @@
 
   python studio/longform/tg_upload.py <file.mp4> "<caption>"
 
-Needs TG_API_ID and TG_API_HASH (an app id + hash from my.telegram.org; Night School's pair works too: they belong to the account,
+Needs TG_API_ID and TG_API_HASH (an app id + hash from my.telegram.org; an existing pair works too: they belong to the account,
 not to a bot), plus TG_BOT_TOKEN and TG_CHAT_ID. The chat must have written to the bot once. Prints nothing private.
 """
 import asyncio

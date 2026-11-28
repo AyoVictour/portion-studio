@@ -109,7 +109,8 @@ def proofread(words, vocab, chunk=450):
              f"Names and terms that may appear: {vocab or '(none given)'}.\n"
              "Return ONLY a JSON list of corrections for words that are clearly wrong: [{\"i\": number, \"text\": \"the right word\"}]. "
              "Fix mis-heard names, scripture book names, and plain mishearings. Keep the speaker's own grammar, dialect and Pidgin as spoken: do not "
-             "polish. One word replaced by one word. If nothing is clearly wrong, return [].\n\n" + text)
+             "polish. Each correction replaces one numbered word. A name heard as several words: put the whole name on "
+             "the first word and give the other words an empty text (\"\"). If nothing is clearly wrong, return [].\n\n" + text)
         try:
             ans = claude(q, model="sonnet", max_turns=1, timeout=300)
             fixes = json.loads(re.search(r"\[.*\]", ans, re.S).group(0))
