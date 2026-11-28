@@ -329,8 +329,9 @@ def claude(system, user, schema, model=None, tools="", timeout=900, max_turns=4,
     return so
 
 
-def brain(system, user, schema, check=None, label="brain", **kw):
-    """claude() + a code check. A failed check goes back once with the reasons; a second failure raises."""
+def brain(system, user, schema, check=None, label="brain", lenient=False, **kw):
+    """claude() + a code check. A failed check goes back once with the reasons; a second failure raises, or with
+    lenient=True returns the answer anyway (the caller drops the items that fail, e.g. one bad proposal of eight)."""
     ans = claude(system, user, schema, label=label, **kw)
     if not check:
         return ans
@@ -342,8 +343,10 @@ def brain(system, user, schema, check=None, label="brain", **kw):
                  + "\n- ".join(problems) + "\n\nPrevious answer:\n" + json.dumps(ans, ensure_ascii=False)[:6000],
                  schema, label=label + " (retry)", **kw)
     problems = check(ans)
-    if problems:
+    if problems and not lenient:
         raise RuntimeError(f"{label}: checks failed twice: " + "; ".join(problems)[:600])
+    if problems:
+        log(f"{label}: {len(problems)} item(s) still fail; they are dropped")
     return ans
 
 

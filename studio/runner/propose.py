@@ -120,14 +120,19 @@ def main():
                            f"Propose the {6 if len(halves) > 1 else 8} strongest moments in THIS part only.\n" if len(halves) > 1 else
                            "\nPropose the 8 strongest moments.\n") + "\nTranscript (YouTube captions, time = start of each line):\n" + c.transcript(part)
             with c.Step(f"propose pass {k + 1}"):
-                ans = c.brain(system, user, PROP_SCHEMA, check=check_props(plain, lo, hi), label=f"propose {k + 1}")
+                ans = c.brain(system, user, PROP_SCHEMA, check=check_props(plain, lo, hi), label=f"propose {k + 1}", lenient=True)
             for p in ans["proposals"]:
                 p["pass"] = k + 1
                 cands.append(p)
         # drop failed and overlapping candidates in code (the judge only sees real ones)
         good = []
         for p in cands:
-            a, b, ht = c.secs(p["start"]), c.secs(p["end"]), c.secs(p["hook_time"])
+            try:
+                a, b, ht = c.secs(p["start"]), c.secs(p["end"]), c.secs(p["hook_time"])
+            except ValueError:
+                continue
+            if b <= a or (p["format"] == "short" and not 25 <= b - a <= 300) or (p["format"] == "long" and not 300 <= b - a <= 1800):
+                continue
             p["quote_ok"] = c.quote_score(plain, p["hook_quote"], ht)
             p["end_ok"] = c.quote_score(plain, p["conclusion_quote"], b, window=200)
             if p["quote_ok"] < 0.8:
