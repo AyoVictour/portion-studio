@@ -236,14 +236,15 @@ def main():
     sent = {"review": False, "full": False}
     with Step("delivery"):
         title = spec.get("title", name)
-        sent["review"] = telegram("", file_path=review, caption=f"Long-form ready to review: {title}\n\nChapters:\n{chapters}"[:1000])
-        for th in thumbs:
-            telegram("", file_path=th, caption=os.path.basename(th)[-11:-4])
+        # message ids (not just "sent"): the bot copies these messages into the content bank once the video is approved
+        sent["review"] = telegram("", file_path=review, caption=f"Long-form ready to review: {title}\n\nChapters:\n{chapters}"[:1000], as_="video")
+        thumb_msgs = [m for m in (telegram("", file_path=th, caption=f"Cover {os.path.basename(th)[-5:-4]}", as_="photo") for th in thumbs) if m]
         if os.environ.get("TG_API_ID") and os.environ.get("TG_API_HASH"):
-            r = subprocess.run([py, os.path.join(HERE, "tg_upload.py"), mp4, f"{title}"], capture_output=True, text=True)
-            sent["full"] = r.returncode == 0
+            r = subprocess.run([py, os.path.join(HERE, "tg_upload.py"), mp4, f"{title} (full size, for YouTube)"], capture_output=True, text=True)
+            m = re.search(r"message_id (\d+)", r.stdout or "")
+            sent["full"] = int(m.group(1)) if r.returncode == 0 and m else False
     size = round(os.path.getsize(mp4) / 1e6, 1)
-    report("done", name=name, duration_s=round(dur, 1), size_mb=size, proofread_changes=changes, sent=sent, chapters=chapters,
+    report("done", name=name, duration_s=round(dur, 1), size_mb=size, proofread_changes=changes, sent=sent, chapters=chapters, thumb_msgs=thumb_msgs,
            full_file="sent in Telegram" if sent["full"] else f"{size} MB, kept on the runner only: set TG_API_ID and TG_API_HASH for the full file")
     log("job done")
 

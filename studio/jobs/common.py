@@ -43,7 +43,7 @@ def _post(url, data, headers, timeout=60):
         return f"HTTP {e.code}: {e.read().decode('utf-8', 'replace')[:200]}"
 
 
-def telegram(text, file_path=None, caption=None):
+def telegram(text, file_path=None, caption=None, as_="document"):
     """Direct message to the editor through the studio bot. Returns True when Telegram accepted it."""
     tok = os.environ.get("TG_BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN")
     chat = os.environ.get("TG_CHAT_ID") or os.environ.get("TELEGRAM_CHAT_ID")
@@ -52,15 +52,20 @@ def telegram(text, file_path=None, caption=None):
         return False
     base = f"https://api.telegram.org/bot{tok}"
     if file_path:
-        out = subprocess.run(["curl", "-sS", "-m", "300", "-F", f"chat_id={chat}", "-F", f"document=@{file_path}",
-                              "--form-string", f"caption={(caption or text)[:1000]}", f"{base}/sendDocument"],
+        field, method = {"video": ("video", "sendVideo"), "photo": ("photo", "sendPhoto")}.get(as_, ("document", "sendDocument"))
+        extra = ["-F", "supports_streaming=true"] if as_ == "video" else []
+        out = subprocess.run(["curl", "-sS", "-m", "300", "-F", f"chat_id={chat}", "-F", f"{field}=@{file_path}", *extra,
+                              "--form-string", f"caption={(caption or text)[:1000]}", f"{base}/{method}"],
                              capture_output=True, text=True).stdout
     else:
         out = _post(f"{base}/sendMessage", json.dumps({"chat_id": chat, "text": text[:4000], "disable_web_page_preview": True}).encode(),
                     {"Content-Type": "application/json"})
-    ok = '"ok":true' in out
-    log("telegram:", "sent" if ok else "FAILED " + out[:120])
-    return ok
+    try:
+        mid = json.loads(out)["result"]["message_id"] if '"ok":true' in out else None
+    except Exception:  # noqa: BLE001
+        mid = None
+    log("telegram:", "sent" if mid else "FAILED " + out[:120])
+    return mid or False                     # the message id (true) or False: the bot can copy the message later
 
 
 def bot_job_result(kind, payload):
