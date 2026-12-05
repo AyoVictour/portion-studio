@@ -3,9 +3,11 @@
 Payload: {"video": "<id>", "part": 1, "sent": [[start_s, end_s], ...], "info": {...}, "rules": [...]}
 - The live's own numbered audio pieces (the another job recorder's method: <signed address>&sq=N, the live edge from
   X-Head-Seqnum), fetched in the background from 20 minutes before the edge.
-- Every 6 minutes of new audio: Whisper (stream clock), loudness peaks measured by code, then one narrow question to the
-  brain on the last 20 minutes: which moments are hot? Code checks every answer (real phrases, length, not sent before).
-- Each hot moment goes to the editor at once: the card, a 20-second sound bite, 🎬 / ✖. 🎬 starts a make job that builds the
+- Every 6 minutes of new audio: Whisper (stream clock) and loudness peaks measured by code. Every 30 minutes (and once
+  more when the live ends or the next part takes over): one narrow question to the brain on the last 35 minutes: which
+  moment is juicy? Code checks every answer (real phrases, length, not sent before). The editor asked on 5 Dec 2026 for
+  juicy moments only and for fewer plan calls: at most one card per pass, score 9 or more.
+- Each juicy moment goes to the editor at once: the card, a 20-second sound bite, 🎬 / ✖. 🎬 starts a make job that builds the
   clip from the live pieces (the bot passes it the piece numbers), without waiting for the service to end.
 - A beat to the bot every minute (the editor's /stop arrives there). Near GitHub's 6-hour limit the next part takes over.
 """
@@ -27,10 +29,13 @@ from make import phrases, whisper, CL  # noqa: E402
 
 D = os.path.abspath("live")
 A = os.path.join(D, "a")
-CHUNK_S = 360              # Whisper every 6 minutes of new audio
-BACK_S = 20 * 60           # start 20 minutes before the live edge; the brain reads the last 20 minutes
+CHUNK_S = 360              # Whisper every 6 minutes of new audio (keeps the beat going; Whisper costs no plan)
+BACK_S = 20 * 60           # start 20 minutes before the live edge
+BRAIN_EVERY_S = 30 * 60    # the brain looks every 30 minutes of stream (5 Dec 2026: was every 6)
+WINDOW_S = 35 * 60         # ... at the last 35 minutes, so passes overlap by 5 and nothing falls between them
 HANDOVER_S = 5 * 3600 + 35 * 60
-HOT_MIN = 7.5
+HOT_MIN = 9.0              # juicy only (5 Dec 2026: 811 cards at 7.5+ in a week, 3 made)
+PER_PASS = 1               # at most one card per pass
 READ_OUT = re.compile(r"\b(reading|read out|read by|reads?)\b[^.;]{0,40}\b(testimon\w*|letter|slide|message from)\b"
                       r"|\b(testimon\w*|letter)\b[^.;]{0,30}\b(read out|read by|being read)\b", re.I)
 
@@ -209,14 +214,97 @@ def main():
     chans = (c.playbook_file("channels.json", {}) or {}).get("channels", [])
     ch = next((x for x in chans if x["name"].lower() == lv.channel.lower() or x["label"].lower() in lv.channel.lower()), None)
     sent = [tuple(x) for x in pay.get("sent") or []]
-    words = []                          # stream-time words heard so far (only the last ~25 min are kept)
+    words = []                          # stream-time words heard so far (only the last ~40 min are kept)
     done_to = lv.first                  # pieces before this one are transcribed
+    brain_at = None                     # stream time of the last brain pass
     last_beat = 0
     n_sent = 0
     system = c.scrub(c.prompt("hot"))
     if pay.get("rules"):
         system += "\n\nRules learned from the editor's reviews (follow them):\n- " + "\n- ".join(pay["rules"])
     model = whisper()
+    peaks_all = []                      # crowd peaks heard so far (stream time, dB)
+
+    def hot_pass(edge_t):
+        """One brain pass over the last WINDOW_S of stream; sends at most PER_PASS juicy cards."""
+        nonlocal sent, n_sent, brain_at
+        window = [w for w in words if w["start"] > edge_t - WINDOW_S]
+        if len(window) < 80:
+            return
+        ph = phrases(window)
+        peaks = [p for p in peaks_all if p[0] > edge_t - WINDOW_S]
+        user = (f"Live: {lv.title}\nChannel: {lv.channel}\nUsual preacher on this channel: {(ch or {}).get('label', 'unknown')}"
+                f"{' (other speakers are common here)' if (ch or {}).get('speaker_varies') else ''}\n"
+                f"Crowd loudness peaks (stream time, dB over the usual level): " + (", ".join(f"{c.hms(t)} +{d}" for t, d in peaks) or "none") + "\n"
+                "Already sent (never repeat): " + (", ".join(f"{c.hms(a)}-{c.hms(b)}" for a, b in sent) or "nothing yet") + "\n\n"
+                "The last minutes (phrase id [stream time] text):\n" + "\n".join(f"P{p['id']} [{c.hms(p['start'])}] {p['text']}" for p in ph))
+
+        def check(a):
+            bad = []
+            for k, m in enumerate(a["moments"]):
+                if not (0 <= m["from"] <= m["hook_phrase"] <= m["to"] < len(ph)):
+                    bad.append(f"moment {k + 1}: ids must satisfy from <= hook_phrase <= to, within 0-{len(ph) - 1}")
+                    continue
+                span = ph[m["to"]]["end"] - ph[m["from"]]["start"]
+                if not 20 <= span <= 180:
+                    bad.append(f"moment {k + 1}: {span:.0f} s; a moment needs 25-120 s")
+                if c.quote_score([(w["start"], w["text"]) for w in window], m["hook_quote"]) < 0.8:
+                    bad.append(f"moment {k + 1}: the hook quote is not word for word in the transcript")
+            return bad
+        try:
+            with c.Step("hot pass"):
+                ans = c.brain(system, user, HOT_SCHEMA, check=check, label="hot")
+        except c.PlanLimit as e:
+            c.report("limit", resets_at=e.resets_at, reason=str(e)[:200], usage=c.USAGE, keep_running=True)
+            time.sleep(300)
+            return
+        except RuntimeError as e:
+            c.log(f"hot pass skipped ({type(e).__name__})")
+            return
+        brain_at = edge_t
+        sent_now = 0
+        for m in sorted(ans["moments"], key=lambda m: -m["score"]):
+            if sent_now >= PER_PASS:
+                break
+            if m["score"] < HOT_MIN:
+                continue
+            # 28 Nov: a testimony read out by the MC is a text slide on screen (no face, logos, phone numbers)
+            if READ_OUT.search(f"{m['speaker']} {m['why']}"):
+                c.log("skipped a read-out testimony")
+                continue
+            a, b = ph[m["from"]]["start"] - 1.0, ph[m["to"]]["end"] + 2.0
+            if any(min(b, y) - max(a, x) > 0.4 * (b - a) for x, y in sent):
+                continue
+            hook_t = ph[m["hook_phrase"]]["start"]
+            sq_from = max(0, int(a / lv.seg) - int(25 / lv.seg))
+            sq_to = min(lv.head or 10 ** 9, int(math.ceil(b / lv.seg)) + int(25 / lv.seg))
+            moment = {"start_s": a, "end_s": b, "hook_s": hook_t, "hook_quote": m["hook_quote"], "headline": m["headline"],
+                      "why": m["why"], "speaker": m["speaker"], "score": m["score"], "format": "short",
+                      "live": {"seg": lv.seg, "sq_from": sq_from, "sq_to": sq_to},
+                      "info": {"title": lv.title, "channel": lv.channel, "channel_id": None, "duration": None}}
+            r = c.api("/runner/moment", {"video": vid, "moment": moment})
+            mid = r.get("id")
+            if not mid:
+                continue
+            bite = os.path.join(D, f"bite_{mid}.ogg")
+            b0, b1 = int(max(0, hook_t - 4) / lv.seg), int((hook_t + 17) / lv.seg)
+            lv.audio(b0, b1, bite, fmt=("-ss", f"{max(0.0, hook_t - 4 - b0 * lv.seg):.2f}", "-t", "20", "-c:a", "libopus", "-b:a", "48k"))
+            cap = (f"🔥 <b>{c.esc(m['headline'])}</b>\n<i>“{c.esc(m['hook_quote'])}”</i>\n\n{c.esc(m['why'])}\n\n"
+                   f"{c.esc(lv.channel)} · live, {c.hms(hook_t)} in · {c.esc(m['speaker'])}\n🎧 The line is in this sound bite.")[:1024]
+            kb = {"inline_keyboard": [[{"text": "🎬 Make it now", "callback_data": f"mk:{mid}"}, {"text": "✖ Skip", "callback_data": f"sk:{mid}"}]]}
+            try:
+                if os.path.exists(bite):
+                    with open(bite, "rb") as f:
+                        msg = c.tg("sendVoice", files={"voice": f}, chat_id=c.TG_CHAT, caption=cap, parse_mode="HTML", reply_markup=kb)
+                else:
+                    msg = c.tg("sendMessage", chat_id=c.TG_CHAT, text=cap, parse_mode="HTML", reply_markup=kb)
+                c.report("moment_sent", moment=mid, message_id=msg["message_id"])
+                sent.append((a, b))
+                n_sent += 1
+                sent_now += 1
+            except Exception as e:  # noqa: BLE001
+                c.log(f"card not sent ({type(e).__name__})")
+
     try:
         while True:
             now = time.time()
@@ -231,6 +319,8 @@ def main():
                 lv.handed = True
                 c.report("handover")
             if now - t_start > HANDOVER_S + 300:
+                if brain_at is None or done_to * lv.seg - brain_at > 120:
+                    hot_pass(done_to * lv.seg)
                 c.report("handed_over")
                 c.log("handed over")
                 break
@@ -244,6 +334,8 @@ def main():
             ready = (have_to - done_to) * lv.seg
             if ready < CHUNK_S and not (ended and ready > 20):
                 if ended:
+                    if brain_at is None or done_to * lv.seg - brain_at > 120:
+                        hot_pass(done_to * lv.seg)
                     c.report("listen_end", reason="ended")
                     break
                 time.sleep(10)
@@ -261,80 +353,13 @@ def main():
                     for w in sg.words or []:
                         if w.word.strip():
                             words.append({"text": w.word.strip(), "start": round(t0 + w.start, 2), "end": round(t0 + w.end, 2), "p": round(w.probability, 3)})
-            peaks = loud_peaks(wav, t0)
+            peaks_all.extend(loud_peaks(wav, t0))
             done_to = have_to
             edge_t = done_to * lv.seg
-            words = [w for w in words if w["start"] > edge_t - BACK_S - 300]
-            window = [w for w in words if w["start"] > edge_t - BACK_S]
-            if len(window) < 80:
-                continue
-            ph = phrases(window)
-            user = (f"Live: {lv.title}\nChannel: {lv.channel}\nUsual preacher on this channel: {(ch or {}).get('label', 'unknown')}"
-                    f"{' (other speakers are common here)' if (ch or {}).get('speaker_varies') else ''}\n"
-                    f"Crowd loudness peaks (stream time, dB over the usual level): " + (", ".join(f"{c.hms(t)} +{d}" for t, d in peaks) or "none") + "\n"
-                    "Already sent (never repeat): " + (", ".join(f"{c.hms(a)}-{c.hms(b)}" for a, b in sent) or "nothing yet") + "\n\n"
-                    "The last minutes (phrase id [stream time] text):\n" + "\n".join(f"P{p['id']} [{c.hms(p['start'])}] {p['text']}" for p in ph))
-
-            def check(a):
-                bad = []
-                for k, m in enumerate(a["moments"]):
-                    if not (0 <= m["from"] <= m["hook_phrase"] <= m["to"] < len(ph)):
-                        bad.append(f"moment {k + 1}: ids must satisfy from <= hook_phrase <= to, within 0-{len(ph) - 1}")
-                        continue
-                    span = ph[m["to"]]["end"] - ph[m["from"]]["start"]
-                    if not 20 <= span <= 180:
-                        bad.append(f"moment {k + 1}: {span:.0f} s; a moment needs 25-120 s")
-                    if c.quote_score([(w["start"], w["text"]) for w in window], m["hook_quote"]) < 0.8:
-                        bad.append(f"moment {k + 1}: the hook quote is not word for word in the transcript")
-                return bad
-            try:
-                with c.Step("hot pass"):
-                    ans = c.brain(system, user, HOT_SCHEMA, check=check, label="hot")
-            except c.PlanLimit as e:
-                c.report("limit", resets_at=e.resets_at, reason=str(e)[:200], usage=c.USAGE, keep_running=True)
-                time.sleep(300)
-                continue
-            except RuntimeError as e:
-                c.log(f"hot pass skipped ({type(e).__name__})")
-                continue
-            for m in sorted(ans["moments"], key=lambda m: -m["score"]):
-                if m["score"] < HOT_MIN:
-                    continue
-                # 28 Nov: a testimony read out by the MC is a text slide on screen (no face, logos, phone numbers)
-                if READ_OUT.search(f"{m['speaker']} {m['why']}"):
-                    c.log("skipped a read-out testimony")
-                    continue
-                a, b = ph[m["from"]]["start"] - 1.0, ph[m["to"]]["end"] + 2.0
-                if any(min(b, y) - max(a, x) > 0.4 * (b - a) for x, y in sent):
-                    continue
-                hook_t = ph[m["hook_phrase"]]["start"]
-                sq_from = max(0, int(a / lv.seg) - int(25 / lv.seg))
-                sq_to = min(lv.head or 10 ** 9, int(math.ceil(b / lv.seg)) + int(25 / lv.seg))
-                moment = {"start_s": a, "end_s": b, "hook_s": hook_t, "hook_quote": m["hook_quote"], "headline": m["headline"],
-                          "why": m["why"], "speaker": m["speaker"], "score": m["score"], "format": "short",
-                          "live": {"seg": lv.seg, "sq_from": sq_from, "sq_to": sq_to},
-                          "info": {"title": lv.title, "channel": lv.channel, "channel_id": None, "duration": None}}
-                r = c.api("/runner/moment", {"video": vid, "moment": moment})
-                mid = r.get("id")
-                if not mid:
-                    continue
-                bite = os.path.join(D, f"bite_{mid}.ogg")
-                b0, b1 = int(max(0, hook_t - 4) / lv.seg), int((hook_t + 17) / lv.seg)
-                lv.audio(b0, b1, bite, fmt=("-ss", f"{max(0.0, hook_t - 4 - b0 * lv.seg):.2f}", "-t", "20", "-c:a", "libopus", "-b:a", "48k"))
-                cap = (f"🔥 <b>{c.esc(m['headline'])}</b>\n<i>“{c.esc(m['hook_quote'])}”</i>\n\n{c.esc(m['why'])}\n\n"
-                       f"{c.esc(lv.channel)} · live, {c.hms(hook_t)} in · {c.esc(m['speaker'])}\n🎧 The line is in this sound bite.")[:1024]
-                kb = {"inline_keyboard": [[{"text": "🎬 Make it now", "callback_data": f"mk:{mid}"}, {"text": "✖ Skip", "callback_data": f"sk:{mid}"}]]}
-                try:
-                    if os.path.exists(bite):
-                        with open(bite, "rb") as f:
-                            msg = c.tg("sendVoice", files={"voice": f}, chat_id=c.TG_CHAT, caption=cap, parse_mode="HTML", reply_markup=kb)
-                    else:
-                        msg = c.tg("sendMessage", chat_id=c.TG_CHAT, text=cap, parse_mode="HTML", reply_markup=kb)
-                    c.report("moment_sent", moment=mid, message_id=msg["message_id"])
-                    sent.append((a, b))
-                    n_sent += 1
-                except Exception as e:  # noqa: BLE001
-                    c.log(f"card not sent ({type(e).__name__})")
+            words = [w for w in words if w["start"] > edge_t - WINDOW_S - 300]
+            peaks_all[:] = [p for p in peaks_all if p[0] > edge_t - WINDOW_S - 300]
+            if brain_at is None or edge_t - brain_at >= BRAIN_EVERY_S or ended:
+                hot_pass(edge_t)
     finally:
         lv.stop.set()
     c.log(f"{n_sent} hot moments sent")

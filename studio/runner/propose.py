@@ -17,6 +17,7 @@ import common as c  # noqa: E402
 
 WORK = os.path.abspath("work")
 
+JUICY_MIN = 8.5
 PROP_SCHEMA = {"type": "object", "required": ["proposals"], "properties": {"proposals": {"type": "array", "maxItems": 8, "items": {
     "type": "object", "required": ["format", "start", "end", "hook_quote", "hook_time", "conclusion_quote", "headline", "why", "speaker"],
     "properties": {"format": {"type": "string", "enum": ["short", "long"]}, "start": {"type": "string"}, "end": {"type": "string"},
@@ -155,7 +156,8 @@ def main():
                         label="judge")
     except c.PlanLimit as e:
         c.limit_wait(e)
-    ranked = sorted((r for r in j["ranked"] if r.get("keep")), key=lambda r: -r["score"])
+    # juicy only (the editor, 5 Dec 2026): the judge keeps 9+; 8.5 leaves a little room for its rounding
+    ranked = sorted((r for r in j["ranked"] if r.get("keep") and r["score"] >= JUICY_MIN), key=lambda r: -r["score"])
     seen, out = set(), []
     for r in ranked:
         if r["id"] in seen:
