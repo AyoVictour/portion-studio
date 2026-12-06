@@ -1,6 +1,7 @@
 """Propose the best moments of one sermon (job kind "propose").
 
-Payload: {"video": "<id>", "n": 6, "skip": [[start, end], ...] (already clipped), "rules": [learned rules], "examples": [...]}
+Payload: {"video": "<id>", "n": 6, "skip": [[start, end], ...] (already clipped), "rules": [learned rules], "examples": [...],
+          "want_long": true when the week is short of long videos (ask for the sermon's long sections too)}
 1. YouTube metadata + captions (the studio's own login), "most replayed" curve, [Applause]/[Laughter] marks.
 2. Two separate proposal passes (first half, second half with overlap), so nothing late in a long service is skimmed.
 3. A separate judge scores every candidate against the rubric and keeps the best n. Proposer and judge never see
@@ -18,6 +19,8 @@ import common as c  # noqa: E402
 WORK = os.path.abspath("work")
 
 JUICY_MIN = 8.5
+LONG_MIN = 8.5                               # long sections: same bar, scored on the whole arc (judge.md)
+LONG_PER_SERMON = 1                          # the best long section of a sermon, on top of its shorts
 PROP_SCHEMA = {"type": "object", "required": ["proposals"], "properties": {"proposals": {"type": "array", "maxItems": 8, "items": {
     "type": "object", "required": ["format", "start", "end", "hook_quote", "hook_time", "conclusion_quote", "headline", "why", "speaker"],
     "properties": {"format": {"type": "string", "enum": ["short", "long"]}, "start": {"type": "string"}, "end": {"type": "string"},
@@ -83,6 +86,7 @@ def main():
     pay = c.job()
     c.report("progress", note="started")
     vid, n = pay["video"], int(pay.get("n", 6))
+    want_long = bool(pay.get("want_long"))
     with c.Step("youtube"):
         m = c.meta(vid)
         cap = c.captions(vid, WORK)
@@ -112,6 +116,9 @@ def main():
     mid = dur / 2
     halves = [(0, mid + 120), (mid - 120, dur + 1)] if dur > 2400 else [(0, dur + 1)]
     cands = []
+    long_ask = ("We are short of long videos this week. Besides the shorts, look hard for this part's best \"long\" section "
+                "(6-20 min, the long-form bar above) and propose it if one meets the bar; up to 2 long sections. None is fine "
+                "if nothing holds a stranger for the whole section.\n") if want_long and dur >= 600 else ""
     try:
         for k, (lo, hi) in enumerate(halves):
             part = [(t, w) for t, w in words if lo <= t < hi]
@@ -119,7 +126,7 @@ def main():
                 continue
             user = head + (f"\nThis is part {k + 1} of {len(halves)} of the transcript ({c.hms(lo)} to {c.hms(min(hi, dur))}). "
                            f"Propose the {6 if len(halves) > 1 else 8} strongest moments in THIS part only.\n" if len(halves) > 1 else
-                           "\nPropose the 8 strongest moments.\n") + "\nTranscript (YouTube captions, time = start of each line):\n" + c.transcript(part)
+                           "\nPropose the 8 strongest moments.\n") + long_ask + "\nTranscript (YouTube captions, time = start of each line):\n" + c.transcript(part)
             with c.Step(f"propose pass {k + 1}"):
                 ans = c.brain(system, user, PROP_SCHEMA, check=check_props(plain, lo, hi), label=f"propose {k + 1}", lenient=True)
             for p in ans["proposals"]:
@@ -149,7 +156,8 @@ def main():
         judge_user = head + "\nCandidates (each with the transcript around it):\n\n" + "\n\n".join(
             f"#{i} [{p['format']}] {p['start']}-{p['end']} | hook: \"{p['hook_quote']}\" ({p['hook_time']}) | headline: {p['headline']}\n"
             + c.transcript([(t, w) for t, w in words if c.secs(p['start']) - 20 <= t <= c.secs(p['end']) + 20])
-            for i, p in enumerate(good)) + f"\n\nScore every candidate and keep the best {n}."
+            for i, p in enumerate(good)) + f"\n\nScore every candidate and keep the best {n} shorts" + (
+                " and the best long section (scored on the long-form bar)." if any(p["format"] == "long" for p in good) else ".")
         with c.Step("judge"):
             j = c.brain(c.scrub(c.prompt("judge")), judge_user, JUDGE_SCHEMA,
                         check=lambda a: [] if all(0 <= r["id"] < len(good) for r in a["ranked"]) else ["ids must be the # numbers given"],
@@ -158,16 +166,20 @@ def main():
         c.limit_wait(e)
     # juicy only (the editor, 5 Dec 2026): the judge keeps 9+; 8.5 leaves a little room for its rounding
     ranked = sorted((r for r in j["ranked"] if r.get("keep") and r["score"] >= JUICY_MIN), key=lambda r: -r["score"])
-    seen, out = set(), []
+    # shorts and long sections are kept apart: the best long section never pushes out a short, nor the other way
+    seen, shorts, longs = set(), [], []
     for r in ranked:
         if r["id"] in seen:
             continue
         seen.add(r["id"])
         p = dict(good[r["id"]], score=r["score"], judge=r["note"])
         p["start_s"], p["end_s"], p["hook_s"] = c.secs(p["start"]), c.secs(p["end"]), c.secs(p["hook_time"])
-        out.append(p)
-        if len(out) >= n:
-            break
+        if p["format"] == "long":
+            if p["score"] >= LONG_MIN and len(longs) < LONG_PER_SERMON:
+                longs.append(p)
+        elif len(shorts) < n:
+            shorts.append(p)
+    out = longs + shorts
     c.report("proposals", info=info, proposals=out, candidates=len(cands), usage=c.USAGE)
     c.log(f"{len(out)} proposals sent")
 

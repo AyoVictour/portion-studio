@@ -25,7 +25,7 @@ PAD = 3.0
 LONG_SILENCE = 4.0                           # house rule (16 Oct): trim only silences over 4 s
 
 PLAN_SCHEMA = {"type": "object", "required": ["body_from", "body_to", "drop", "hook", "chapters", "title", "cold_open_label",
-                                              "label", "label_small", "blessing", "vocabulary", "keep", "thumb_text", "flags"],
+                                              "label", "label_small", "blessing", "vocabulary", "keep", "thumb_text", "description", "flags"],
                "properties": {
                    "body_from": {"type": "integer"}, "body_to": {"type": "integer"},
                    "drop": {"type": "array", "items": {"type": "object", "required": ["from", "to", "why"],
@@ -36,7 +36,7 @@ PLAN_SCHEMA = {"type": "object", "required": ["body_from", "body_to", "drop", "h
                                 "properties": {"at": {"type": "integer"}, "title": {"type": "string"}}}},
                    "title": {"type": "string"}, "cold_open_label": {"type": "string"}, "label": {"type": "string"},
                    "label_small": {"type": "string"}, "blessing": {"type": "string"}, "vocabulary": {"type": "string"},
-                   "keep": {"type": "array", "items": {"type": "string"}}, "thumb_text": {"type": "string"},
+                   "keep": {"type": "array", "items": {"type": "string"}}, "thumb_text": {"type": "string"}, "description": {"type": "string"},
                    "flags": {"type": "array", "items": {"type": "string"}}}}
 
 
@@ -115,7 +115,9 @@ def check_plan(ph, window):
             bad.append("blessing: about 20-25 words")
         if p["thumb_text"].count("|") != 1 or not re.search(r"\*[^*]+\*", p["thumb_text"]) or len(p["thumb_text"].split()) > 7:
             bad.append("thumb_text: 2-6 words, two lines split by one '|', one word in *stars*")
-        if re.search("[–—]", p["title"] + p["cold_open_label"] + p["blessing"] + p["thumb_text"] + "".join(ch["title"] for ch in p["chapters"])):
+        if not 300 <= len(p["description"]) <= 1000 or p["description"].count("#") < 2:
+            bad.append("description: 400-900 characters, ending with 3 hashtags")
+        if re.search("[–—]", p["title"] + p["cold_open_label"] + p["blessing"] + p["thumb_text"] + p["description"] + "".join(ch["title"] for ch in p["chapters"])):
             bad.append("no en or em dashes in any text")
         return bad
     return check
@@ -279,7 +281,7 @@ def main():
     if not thumb.get("photo"):
         flags.append("no official photo of the speaker on file: the cover cut-out comes from a video frame")
     summary = {"title": spec["title"], "minutes": round((hook_s + body_s) / 60 + 0.2, 1), "hook_s": round(hook_s), "cuts": len(ranges),
-               "chapters": [x[1] for x in chapters], "drops": [d["why"] for d in p["drop"]][:8], "thumb_text": thumb["text"],
+               "chapters": [x[1] for x in chapters], "drops": [d["why"] for d in p["drop"]][:8], "thumb_text": thumb["text"], "description": p["description"].strip(),
                "flags": flags[:6]}
     c.report("lf_plan", info=info, moment=pay.get("moment_id"), payload=payload, summary=summary, usage=c.USAGE)
     c.log("plan sent to the bot")
