@@ -274,6 +274,22 @@ def playbook_file(rel, default=None):
     return json.load(open(p, encoding="utf-8")) if p.endswith(".json") else open(p, encoding="utf-8").read()
 
 
+def special_event(title):
+    """The special service a sermon or live belongs to (playbook events.json: name, theme, tags), or None."""
+    for e in (playbook_file("events.json", {}) or {}).get("events", []):
+        if title and re.search(e["match"], title, re.I):
+            return e
+    return None
+
+
+def event_line(ev):
+    """The brief's line for a special service (empty list for a regular one)."""
+    if not ev:
+        return []
+    theme = f", theme \"{ev['theme']}\"" if ev.get("theme") else ""
+    return [f"Special service: {ev['name']}{theme} (hashtags {' '.join(ev.get('tags') or [])})"]
+
+
 USAGE = {"calls": 0, "five_hour": None, "seven_day": None, "resets_at": None}
 
 

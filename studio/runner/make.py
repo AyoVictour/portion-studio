@@ -173,9 +173,14 @@ def text_width(text, font, size):
     return ImageFont.truetype(os.path.join(FONTS, font), size).getlength(text)
 
 
-def check_plan(ph, fmt):
+special_event, event_line = c.special_event, c.event_line
+
+
+def check_plan(ph, fmt, ev=None):
     def check(p):
         bad = []
+        if ev and ev["name"].lower() not in p["label"].lower() and "testimony" not in p["label"].lower():
+            bad.append(f"label: at this special service it must start with the event: \"{ev['name']} · <preacher>\"")
         n = len(ph)
         total = 0.0
         for k, r in enumerate(p["ranges"]):
@@ -183,7 +188,7 @@ def check_plan(ph, fmt):
                 bad.append(f"range {k + 1}: phrase ids must be 0-{n - 1} with from <= to")
                 continue
             total += ph[r["to"]]["end"] - ph[r["from"]]["start"] + 0.5
-        lo, hi = (30, 150) if fmt != "long" else (240, 1500)
+        lo, hi = (30, 172) if fmt != "long" else (240, 1500)   # shorts: up to ~170 s + the end card (3-min cap, 8 Dec 2026)
         if not lo <= total <= hi:
             bad.append(f"the clip would be about {total:.0f} s; it must be {lo}-{hi} s")
         if p.get("mono_first") and len(p["ranges"]) > 1 and p["ranges"][0]["from"] <= p["ranges"][1]["from"]:
@@ -208,7 +213,7 @@ def check_plan(ph, fmt):
 
 def plan_user(pay, m, ph, yt_text, examples):
     mo = pay["moment"]
-    lines = [f"Sermon: {m.get('title')}", f"Channel: {m.get('channel')}",
+    lines = [f"Sermon: {m.get('title')}", f"Channel: {m.get('channel')}", *event_line(special_event(m.get("title"))),
              f"Preacher (as shown on screen): {(pay.get('preacher') or {}).get('label') or 'check the transcript and the channel'}",
              f"Format: {mo.get('format', 'short')}",
              f"The picked moment: hook \"{mo.get('hook_quote')}\"; idea for the headline: \"{mo.get('headline')}\"; why: {mo.get('why')}", ""]
@@ -451,34 +456,56 @@ CAP_SCHEMA = {"type": "object", "required": ["youtube_title", "youtube", "instag
               "properties": {k: {"type": "string"} for k in ["youtube_title", "youtube", "instagram", "tiktok", "facebook", "x"]}}
 
 
+def event_check(a, ev):
+    """At a special service: the event's name in every caption and the title, its hashtags on IG/TikTok/YouTube."""
+    if not ev:
+        return [] if a["x"].count("#") == 0 else ["x: no hashtags"]
+    core = re.sub(r"\s*\b20\d\d\b", "", ev["name"]).strip().lower()     # the name without its year
+    bad = [f"{k}: name the special service ({ev['name']}) naturally" for k in ["youtube_title", "youtube", "instagram", "tiktok", "facebook", "x"]
+           if core not in a[k].lower()]
+    for tag in ev.get("tags") or []:
+        bad += [f"{k}: add the hashtag {tag}" for k in ["instagram", "tiktok", "youtube"] if tag.lower() not in a[k].lower()]
+    if a["x"].count("#") > len(ev.get("tags") or []):
+        bad.append(f"x: only the event's hashtags ({' '.join(ev.get('tags') or [])}), no others")
+    return bad
+
+
 def captions(spec, words, pay, m):
     pre = pay.get("preacher") or {}
-    user = (f"Headline on screen: {spec['headline']}\nPreacher: {spec['label']}\nChurch: {pre.get('church', '')}\n"
-            f"Verified handles (use only these, each only on its own platform): {json.dumps(pre.get('handles') or {}, ensure_ascii=False)}\n"
-            f"What the clip says (subtitles): {' '.join(w['text'] for w in words)}\n")
+    ev = special_event(m.get("title"))
+    name = spec["label"].split("·")[-1].strip()
+    user = "\n".join([f"Headline on screen: {spec['headline']}", f"Preacher: {name}", f"Church: {pre.get('church', '')}",
+                      f"Stream or sermon title: {m.get('title') or ''}", *event_line(ev),
+                      f"Verified handles (use only these, each only on its own platform): {json.dumps(pre.get('handles') or {}, ensure_ascii=False)}",
+                      f"What the clip says (subtitles): {' '.join(w['text'] for w in words)}", ""])
     return c.brain(c.scrub(c.prompt("captions")), user, CAP_SCHEMA, label="captions",
                    check=lambda a: ([] if len(a["youtube_title"]) <= 100 else ["youtube_title over 100 characters"])
                    + ([] if a["instagram"].count("#") <= 5 else ["instagram: at most 5 hashtags"])
                    + ([] if a["tiktok"].count("#") <= 5 else ["tiktok: at most 5 hashtags"])
-                   + ([] if a["x"].count("#") == 0 else ["x: no hashtags"]))
+                   + ([] if a["youtube"].count("#") <= 3 else ["youtube: at most 3 hashtags"])
+                   + event_check(a, ev))
 
 
-def template_captions(spec, pay):
-    """Captions without the writing helper (the house template): headline, credit, verified handles, brand line, hashtags."""
+def template_captions(spec, pay, m=None):
+    """Captions without the writing helper (the house template): headline, credit, verified handles, brand line, hashtags.
+    No "sermon on <topic>" line (a moment is not the whole sermon); at a special service, the event and its hashtags."""
     pre = pay.get("preacher") or {}
     name = spec["label"].split("·")[-1].strip()
     church = pre.get("church") or ""
     h = pre.get("handles") or {}
+    ev = special_event((m or {}).get("title"))
     credit = f"🎤 {name}" + (f" · {church}" if church else "")
     tag = "#" + re.sub(r"[^A-Za-z]", "", name.split(" ", 1)[-1] if " " in name else name)
-    five = f"{tag} #Sermon #Faith #Jesus #Christian"
-    base = f"{spec['headline']}\n\nFrom {name}'s sermon."
-    return {"youtube_title": f"{spec['headline']} | {name}"[:100],
-            "youtube": f"{base}\n\n{credit}{(' ' + h['YouTube']) if h.get('YouTube') else ''}\n\nSubscribe to Portion Media for a daily portion of the Word.\n\n{tag} #Sermon #Faith",
+    etags = (ev.get("tags") or []) if ev else []
+    five = " ".join(([tag] + etags + ["#Sermon", "#Faith", "#Jesus", "#Christian"])[:5])
+    three = " ".join(([tag] + etags + ["#Sermon", "#Faith"])[:3])
+    base = f"{spec['headline']}\n\n{name} at {ev['name']}." if ev else spec["headline"]
+    return {"youtube_title": (f"{spec['headline']} | {name}" + (f" | {ev['name']}" if ev else ""))[:100],
+            "youtube": f"{base}\n\n{credit}{(' ' + h['YouTube']) if h.get('YouTube') else ''}\n\nSubscribe to Portion Media for a daily portion of the Word.\n\n{three}",
             "instagram": f"{base}\n\n{credit}{(' ' + h['IG']) if h.get('IG') else ''}\n\nFollow Portion Media for a daily portion of the Word.\n\n{five}",
             "tiktok": f"{base}\n\n{credit}{(' ' + h['TikTok']) if h.get('TikTok') else ''}\n\nFollow Portion Media for a daily portion of the Word.\n\n{five}",
-            "facebook": f"{base}\n\n{credit}\n\nFollow Portion Media for a daily portion of the Word.",
-            "x": f"{spec['headline']}\n\n{name}{(' ' + h['X']) if h.get('X') else ''}"}
+            "facebook": f"{base}\n\n{credit}\n\nFollow Portion Media for a daily portion of the Word." + (f"\n\n{' '.join(etags)}" if etags else ""),
+            "x": f"{spec['headline']}\n\n{name}{(' at ' + ev['name']) if ev else ''}{(' ' + h['X']) if h.get('X') else ''}" + (f"\n\n{' '.join(etags)}" if etags else "")}
 
 
 # ---------- main ----------
@@ -535,7 +562,7 @@ def main():
         system += "\n\nRules learned from the editor's reviews (follow them):\n- " + "\n- ".join(pay["rules"])
     try:
         with c.Step("cut plan"):
-            plan = c.brain(system, plan_user(pay, m, ph, yt_text, examples), CUT_SCHEMA, check=check_plan(ph, fmt), label="cut plan")
+            plan = c.brain(system, plan_user(pay, m, ph, yt_text, examples), CUT_SCHEMA, check=check_plan(ph, fmt, special_event(m.get("title"))), label="cut plan")
         env = envelope(sec)
         ranges, hold = snap(words, ph, plan, env, sec_len)
         mono = []
@@ -611,7 +638,7 @@ def main():
         try:
             caps = captions(spec, fixed, pay, m)
         except Exception as e:  # noqa: BLE001
-            caps = template_captions(spec, pay)
+            caps = template_captions(spec, pay, m)
             caps["_note"] = f"template captions ({type(e).__name__})"
     send = out
     if os.path.getsize(out) > 49.5e6:                     # Telegram's bot upload limit: a phone copy that fits

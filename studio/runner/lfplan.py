@@ -125,7 +125,7 @@ def check_plan(ph, window):
 
 def user_text(pay, m, ph, preacher):
     mo = pay.get("moment") or {}
-    lines = [f"Sermon: {m.get('title')}", f"Channel: {m.get('channel')}",
+    lines = [f"Sermon: {m.get('title')}", f"Channel: {m.get('channel')}", *c.event_line(c.special_event(m.get("title"))),
              f"Preacher (as known on screen): {(preacher or {}).get('label') or mo.get('speaker') or 'check the transcript and the channel'}",
              f"Church: {(preacher or {}).get('church') or ''}",
              f"Why this section was kept: {mo.get('headline')}. {mo.get('why') or ''} Key line: \"{mo.get('hook_quote')}\"", ""]

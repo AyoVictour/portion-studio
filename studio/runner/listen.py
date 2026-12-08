@@ -247,7 +247,7 @@ def main():
                     continue
                 span = ph[m["to"]]["end"] - ph[m["from"]]["start"]
                 if not 20 <= span <= 180:
-                    bad.append(f"moment {k + 1}: {span:.0f} s; a moment needs 25-120 s")
+                    bad.append(f"moment {k + 1}: {span:.0f} s; a moment needs 25-180 s")
                 if c.quote_score([(w["start"], w["text"]) for w in window], m["hook_quote"]) < 0.8:
                     bad.append(f"moment {k + 1}: the hook quote is not word for word in the transcript")
             return bad
