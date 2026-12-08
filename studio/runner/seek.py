@@ -122,6 +122,53 @@ def seek_vod(pay, m):
 
 # ---------- a live service ----------
 
+def gentle_fetch(lv, head, budget_s=900):
+    """Every piece 0..head, gently: YouTube throttles bulk downloads from GitHub's machines (8 Dec 2026: 194 of 1502 pieces
+    in one rush; from a home connection all 400 of a batch came in 14 s). Batches of 100, 4 at a time, a pause between
+    batches, a fresh address and a longer pause when it refuses, until 98% is in or the time is up."""
+    import collections
+    import subprocess
+    import time
+    t0, rnd = time.time(), 0
+    while time.time() - t0 < budget_s:
+        missing = [n for n in range(0, head + 1) if n not in lv.have]
+        if len(missing) <= 0.02 * (head + 1):
+            break
+        rnd += 1
+        batch = missing[:100]
+        cfg = os.path.join(WORK, "fetch.cfg")
+        with open(cfg, "w") as f:
+            for n in batch:
+                f.write(f'url = "{lv.aurl}&sq={n}"\noutput = "{os.path.join(L_A(), f"{n}.m4s.part").replace(os.sep, "/")}"\n')
+        try:
+            r = subprocess.run(["curl", "-sL", "--fail", "--remove-on-error", "--parallel", "--parallel-max", "4", "--max-time", "45",
+                                "--retry", "2", "--connect-timeout", "15", "-w", "%{http_code} %{filename_effective}\n", "-K", cfg],
+                               capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
+            out = r.stdout
+        except subprocess.TimeoutExpired as e:
+            out = e.stdout or ""
+            out = out.decode("utf-8", "replace") if isinstance(out, bytes) else out
+        codes = collections.Counter()
+        for line in out.splitlines():
+            code, _, fn = line.partition(" ")
+            codes[code] += 1
+            if code == "200" and fn.endswith(".part") and os.path.exists(fn):
+                os.replace(fn, fn[:-5])
+                lv.have.add(int(os.path.basename(fn)[:-9]))
+        ok = codes.get("200", 0)
+        if rnd <= 3 or ok < len(batch) / 2:
+            c.log(f"fetch round {rnd}: {dict(codes)} ({len(missing) - ok} still missing)")
+        if ok < len(batch) / 2:                  # refused: a fresh address and a breather
+            lv.refresh()
+            time.sleep(20)
+        else:
+            time.sleep(1)
+
+
+def L_A():
+    import listen as L
+    return L.A
+
 def seek_live(pay):
     import listen as L
     from make import phrases, whisper
@@ -136,15 +183,15 @@ def seek_live(pay):
             return False
         lv.head = head
     with c.Step("audio from the start"):
-        for k in range(2):                               # the whole stream so far, twice for any piece that failed
-            missing = [n for n in range(0, head + 1) if n not in lv.have]
-            for i in range(0, len(missing), 400):
-                lv.fetch(missing[i:i + 400])
-            if k == 0 and getattr(lv, "aurl_stale", False):
-                lv.refresh()
+        gentle_fetch(lv, head)
         lv.seg = lv.measure_seg() or 5.0
-    heard_s = (head + 1) * lv.seg
-    c.log(f"{len(lv.have)} of {head + 1} pieces, piece {lv.seg:.1f}s")
+    got = len([n for n in range(0, head + 1) if n in lv.have])
+    heard_s = got * lv.seg
+    c.log(f"{got} of {head + 1} pieces, piece {lv.seg:.1f}s")
+    if got < 0.8 * (head + 1):
+        c.report("seek_none", reason=f"YouTube only let me download {round(100 * got / (head + 1))}% of the stream so far, so I can't be sure. "
+                 "I'll try again.", live=True, heard_s=heard_s, info={"title": lv.title, "channel": lv.channel})
+        return True
     # a fast rough transcript of everything (names will be off: the brain matches on meaning)
     rough = WhisperModel("base.en" if heard_s > 2400 else "small.en", device="cpu", compute_type="int8", cpu_threads=os.cpu_count() or 4)
     words = []
