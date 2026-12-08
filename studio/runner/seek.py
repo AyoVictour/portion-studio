@@ -206,12 +206,21 @@ def main():
     c.report("progress", note="started")
     os.makedirs(WORK, exist_ok=True)
     os.makedirs(os.path.join(os.path.abspath("live"), "a"), exist_ok=True)
-    with c.Step("youtube info"):
-        m = c.meta(pay["video"])
     try:
-        if m.get("live_status") == "is_live" and seek_live(pay):
-            return
-        if m.get("live_status") in ("is_upcoming",):
+        # YouTube's plain info lookup fails on many live streams ("No video formats found", 8 Dec 2026): try the stream
+        # the listener's way first; only a video that isn't live goes through the info lookup
+        try:
+            if seek_live(pay):
+                return
+        except c.PlanLimit:
+            raise
+        except Exception as e:  # noqa: BLE001
+            if "login refused" in str(e):
+                raise
+            c.log(f"not as a live ({type(e).__name__})")
+        with c.Step("youtube info"):
+            m = c.meta(pay["video"])
+        if m.get("live_status") == "is_upcoming":
             c.report("seek_none", reason="the stream hasn't started yet", live=True, heard_s=0)
             return
         seek_vod(pay, m)
