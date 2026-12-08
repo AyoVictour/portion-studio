@@ -68,7 +68,8 @@ jobs:
             timeout 300 sudo apt-get -qq update; timeout 300 sudo apt-get -qq install -y --no-install-recommends ffmpeg > /dev/null
           fi
           for i in 1 2 3; do timeout 300 python -m pip install -q --timeout 60 --retries 5 -r studio/requirements.txt requests && break; echo "pip try $i failed"; sleep 5; done
-          timeout 300 npm i -g --no-audit --no-fund @anthropic-ai/claude-code > /dev/null
+          for i in 1 2 3; do timeout 300 npm i -g --no-audit --no-fund @anthropic-ai/claude-code > /dev/null && break; echo "npm try $i failed"; sleep 5; done
+          command -v claude > /dev/null
           if [ "$KIND" = "make" ]; then
             (cd studio/cl/projects/portion_media/tools/motion && timeout 300 npm ci --no-audit --no-fund > /dev/null)
           fi

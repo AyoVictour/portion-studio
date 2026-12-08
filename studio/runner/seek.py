@@ -44,6 +44,36 @@ def ask_head(pay, title, channel, live):
             + "\n".join(c.event_line(c.special_event(title))) + "\n")
 
 
+def get_photo(pay):
+    """The screenshot he sent with the request (a Telegram file id), saved next to the work, or None."""
+    if not pay.get("photo"):
+        return None
+    try:
+        import requests
+        f = c.tg("getFile", file_id=pay["photo"])
+        r = requests.get(f"https://api.telegram.org/file/bot{c.TG_TOKEN}/{f['file_path']}", timeout=60)
+        out = os.path.join(WORK, "shot.jpg")
+        open(out, "wb").write(r.content)
+        return out if r.ok and len(r.content) > 1000 else None
+    except Exception as e:  # noqa: BLE001
+        c.log(f"screenshot not fetched ({type(e).__name__})")
+        return None
+
+
+def find(system, user, check, photo, label="seek"):
+    """The brain's 'where is it?'. With a screenshot it may open the picture (Read, from the work folder) first."""
+    if not photo:
+        return c.brain(system, user, FIND_SCHEMA, check=check, label=label)
+    user = ("The editor also sent a screenshot of the moment: shot.jpg in the current folder. Open it first (Read shot.jpg) and "
+            "note who is on stage, what they hold or wear, and any words on screen; use that to recognise the moment in the "
+            "transcript (e.g. a minister reading a testimony while a family holds babies).\n\n" + user)
+    os.environ["BRAIN_CWD"] = WORK
+    try:
+        return c.brain(system, user, FIND_SCHEMA, check=check, label=label, tools="Read", max_turns=6)
+    finally:
+        os.environ.pop("BRAIN_CWD", None)
+
+
 def check_find(words, lo, hi, quote_min):
     def check(a):
         if not a["found"]:
@@ -80,7 +110,7 @@ def seek_vod(pay, m):
     dur = float(m.get("duration") or words[-1][0])
     user = ask_head(pay, m.get("title"), m.get("channel"), False) + f"Length: {c.hms(dur)}\n\nTranscript ({kind}, time = start of each line):\n" + c.transcript(words)
     with c.Step("find it"):
-        a = c.brain(system_prompt(pay), user, FIND_SCHEMA, check=check_find(words, 0, dur, quote_min), label="seek")
+        a = find(system_prompt(pay), user, check_find(words, 0, dur, quote_min), get_photo(pay))
     info = {"title": m.get("title"), "channel": m.get("channel"), "channel_id": m.get("channel_id"), "duration": m.get("duration")}
     if not a["found"]:
         c.report("seek_none", reason=a["reason"], live=False, heard_s=dur, info=info)
@@ -137,7 +167,7 @@ def seek_live(pay):
     user = ask_head(pay, lv.title, lv.channel, True) + (f"Heard so far: {c.hms(heard_s)} of the stream.\n\nTranscript (a rough machine "
                                                          "transcript: names and Nigerian words are often misheard; stream time = start of each line):\n") + c.transcript(words)
     with c.Step("find it"):
-        a = c.brain(system, user, FIND_SCHEMA, check=check_find(words, 0, heard_s, 0.6), label="seek")
+        a = find(system, user, check_find(words, 0, heard_s, 0.6), get_photo(pay))
     if not a["found"]:
         c.report("seek_none", reason=a["reason"], live=True, heard_s=heard_s, info=info)
         return True
