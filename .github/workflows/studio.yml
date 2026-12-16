@@ -55,15 +55,30 @@ jobs:
         with:
           node-version: "24"
 
+      # ffmpeg kept in this repo's Actions cache; BtbN builds looked up by name (Victor 16 Dec 2026: the fixed
+      # n9.0 link died and every run fell back to a slow apt install). Cache miss = the old path.
+      - name: Restore ffmpeg
+        id: ffc
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/ffc
+          key: ffmpeg-btbn-static-v2
+
       - name: Tools
+        id: tools
         timeout-minutes: 15
+        env: { GH_TOKEN: "${{ github.token }}" }
         run: |
           set -e
-          mkdir -p "$RUNNER_TEMP/ff"
-          if timeout 180 curl -sL --fail --retry 3 -o "$RUNNER_TEMP/ff/ff.tar.xz" \
-               https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.0-latest-linux64-gpl-9.0.tar.xz; then
+          mkdir -p "$RUNNER_TEMP/ff" "$RUNNER_TEMP/ffc"
+          if [ -x "$RUNNER_TEMP/ffc/ffmpeg" ] && "$RUNNER_TEMP/ffc/ffmpeg" -version > /dev/null 2>&1; then
+            sudo cp "$RUNNER_TEMP/ffc/ffmpeg" "$RUNNER_TEMP/ffc/ffprobe" /usr/local/bin/; echo "ffmpeg from cache"
+          elif FFN=$(gh release view latest -R BtbN/FFmpeg-Builds --json assets --jq '.assets[].name' 2>/dev/null \
+                     | grep -E '^ffmpeg-n[0-9.]+-latest-linux64-gpl-[0-9.]+\.tar\.xz$' | sort -V | tail -1) && [ -n "$FFN" ] \
+               && timeout 180 curl -sL --fail --retry 3 -o "$RUNNER_TEMP/ff/ff.tar.xz" "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/$FFN"; then
             tar -xf "$RUNNER_TEMP/ff/ff.tar.xz" -C "$RUNNER_TEMP/ff" --strip-components=1
             sudo cp "$RUNNER_TEMP/ff/bin/ffmpeg" "$RUNNER_TEMP/ff/bin/ffprobe" /usr/local/bin/
+            cp "$RUNNER_TEMP/ff/bin/ffmpeg" "$RUNNER_TEMP/ff/bin/ffprobe" "$RUNNER_TEMP/ffc/" && echo "save=1" >> "$GITHUB_OUTPUT"; echo "ffmpeg from BtbN $FFN"
           else
             timeout 300 sudo apt-get -qq update; timeout 300 sudo apt-get -qq install -y --no-install-recommends ffmpeg > /dev/null
           fi
@@ -74,6 +89,14 @@ jobs:
             (cd studio/cl/projects/portion_media/tools/motion && timeout 300 npm ci --no-audit --no-fund > /dev/null)
           fi
           echo "cpus $(nproc), ram $(free -g | awk '/Mem/{print $2}') GB, $(ffmpeg -version | head -1 | cut -d' ' -f1-3)"
+
+      - name: Save ffmpeg
+        if: steps.ffc.outputs.cache-hit != 'true' && steps.tools.outputs.save == '1'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/ffc
+          key: ffmpeg-btbn-static-v2
 
       - name: Whisper model cache
         if: inputs.kind == 'make' || inputs.kind == 'listen' || inputs.kind == 'propose' || inputs.kind == 'seek'
