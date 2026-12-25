@@ -10,6 +10,7 @@ Sonnet settles each disagreement) -> framing (pm_clip's tracker + wide shots sho
 """
 import glob
 import json
+import math
 import os
 import re
 import shutil
@@ -22,6 +23,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import common as c  # noqa: E402
+import parts  # noqa: E402
 import yt_upload  # noqa: E402
 
 CL = os.path.abspath(os.path.join(HERE, "..", "cl"))
@@ -993,25 +995,127 @@ def main():
             spec["topbar"] = tb
             json.dump(manifest, open(os.path.join(SERMON, "snippets.json"), "w", encoding="utf-8"), indent=1, ensure_ascii=False)
             os.utime(os.path.join(WORK, NAME + ".track.npz"))
+        S = {"pay": pay, "m": m, "fmt": fmt, "clip_id": clip_id, "vid": vid, "plan": plan, "manifest": manifest, "ranges": ranges,
+             "a": a, "words": words, "fixed": fixed, "flags": flags, "warns": warns, "n_fix": n_fix, "n_issue": n_issue,
+             "n_shots": n_shots, "moved": moved, "ctx_on": ctx_on, "plan_qa": plan_qa}
+        tr = np.load(os.path.join(WORK, NAME + ".track.npz"))
+        of, S["proof"] = machines(pay, vid, int(tr["n"]) / float(tr["fps"]))
+        if of:
+            # The render is shared out: this machine stops here, `of` machines render the pieces side by side, and
+            # a last one joins them, checks the clip and sends it (stage "join").
+            with c.Step("hook bar"):
+                r = sh([sys.executable, PM, "setup", SERMON, NAME], cwd=CL, timeout=900, env=dict(os.environ, DO_NOT_TRACK="1"))
+                if r.returncode != 0:
+                    raise RuntimeError("render setup failed: " + (r.stdout + r.stderr)[-600:])
+            S.update(of=of, steps=c.STEPS, usage=c.USAGE)
+            c.report("progress", clip=clip_id, note=f"rendering on {of} machines")
+            parts.hand_over(S, SERMON, "prep", PREP_FILES, {"parts": json.dumps(list(range(of))), "of": str(of)})
+            c.log(f"handed to {of} render machines")
+            return
         with c.Step("render"):
-            r = sh([sys.executable, PM, "render", SERMON, NAME], cwd=CL, timeout=3600, env=dict(os.environ, DO_NOT_TRACK="1"))
-            out = os.path.join(SERMON, "clips", NAME + ".mp4")
-            if r.returncode != 0 or not os.path.exists(out):
-                raise RuntimeError("render failed: " + (r.stdout + r.stderr)[-900:])
-            done = [l for l in r.stdout.splitlines() if l.startswith(("DONE", "CHECK"))]
-        with c.Step("checks"):
-            checks = {"render": (done[-1] if done else "?").split("|", 1)[-1].strip()}
-            probe = os.path.join(WORK, "lang.wav")
-            sh(["ffmpeg", "-y", "-v", "error", "-i", out, "-t", "12", "-ac", "1", "-ar", "16000", probe])
-            _, info = whisper().transcribe(probe, beam_size=1)
-            checks["language"] = f"{info.language} {info.language_probability:.2f}"
-            if info.language != "en":
-                flags.append({"t": 0, "text": "", "why": f"the first 12 s sound like '{info.language}', not English: check the audio track"})
-            checks["seconds"] = round(duration(out), 1)
-            checks["mb"] = round(os.path.getsize(out) / 1e6, 1)
-            checks["cut_warnings"] = warns[:6]
+            done = render_whole()
     except c.PlanLimit as e:
         c.limit_wait(e)
+    after_render(S, os.path.join(SERMON, "clips", NAME + ".mp4"), done)
+
+
+PREP_FILES = ["snippets.json", "episode.json", f"work/{NAME}_cut.mp4", f"work/{NAME}.final.json", f"work/{NAME}.track.npz",
+              f"work/pm_layers/{NAME}_hookbar.mp4", f"work/pm_layers/{NAME}_hookbar/index.html"]
+MACHINES_MAX = 8       # render machines for one clip (the account's other jobs need room too)
+
+
+def machines(pay, vid, seconds):
+    """How many machines share this clip's render (0 = this machine renders it whole), and whether this run also
+    proves the split (renders the clip whole too and compares the two files). Playbook settings.json "split_render":
+    false = never; {"machines": n} = that many; {"proof": ["<video id>", ...]} = prove it on those videos; missing =
+    on, one machine per 8 s of clip, 2 to 8."""
+    cfg = (c.playbook_file("settings.json", {}) or {}).get("split_render", True)
+    if cfg is False or not os.environ.get("GITHUB_OUTPUT") or pay.get("split") is False:
+        return 0, False
+    cfg = cfg if isinstance(cfg, dict) else {}
+    of = int(cfg.get("machines") or min(MACHINES_MAX, max(2, math.ceil(seconds / 8))))
+    return max(2, min(MACHINES_MAX, of)), vid in (cfg.get("proof") or [])
+
+
+def render_whole():
+    """pm_clip's render of the whole clip on this machine. Returns its DONE / CHECK lines."""
+    r = sh([sys.executable, PM, "render", SERMON, NAME], cwd=CL, timeout=3600, env=dict(os.environ, DO_NOT_TRACK="1"))
+    if r.returncode != 0 or not os.path.exists(os.path.join(SERMON, "clips", NAME + ".mp4")):
+        raise RuntimeError("render failed: " + (r.stdout + r.stderr)[-900:])
+    return [l for l in r.stdout.splitlines() if l.startswith(("DONE", "CHECK"))]
+
+
+def join_parts():
+    """The pieces from every render machine into the finished clip (pm_clip join). Returns its DONE / CHECK lines."""
+    r = sh([sys.executable, PM, "join", SERMON, NAME], cwd=CL, timeout=1800, env=dict(os.environ, DO_NOT_TRACK="1"))
+    if r.returncode != 0 or not os.path.exists(os.path.join(SERMON, "clips", NAME + ".mp4")):
+        raise RuntimeError("join failed: " + (r.stdout + r.stderr)[-900:])
+    return [l for l in r.stdout.splitlines() if l.startswith(("DONE", "CHECK"))]
+
+
+def proof(out):
+    """Is a clip rendered in pieces on several machines the same clip? The whole clip is rendered again here, on
+    one machine, from the very same files, and the two are compared: frame count, length, picture (SSIM and PSNR of
+    every frame, with the worst frame named), loudness, and the sound sample by sample. The joined one stays `out`."""
+    split, single = os.path.join(WORK, "proof_split.mp4"), os.path.join(WORK, "proof_single.mp4")
+    shutil.copy(out, split)
+    t0 = time.time()
+    render_whole()
+    res = {"whole_render_s": round(time.time() - t0)}
+    shutil.copy(out, single)
+    shutil.copy(split, out)
+
+    def facts(f):
+        r = sh(["ffprobe", "-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries",
+                "stream=nb_read_frames,r_frame_rate:format=duration,size", "-of", "json", f])
+        j = json.loads(r.stdout)
+        loud = re.findall(r"I:\s+(-?[\d.]+) LUFS", sh(["ffmpeg", "-hide_banner", "-nostats", "-i", f, "-af", "ebur128", "-f", "null", "-"]).stderr)
+        return {"frames": int(j["streams"][0]["nb_read_frames"]), "rate": j["streams"][0]["r_frame_rate"],
+                "seconds": round(float(j["format"]["duration"]), 3), "mb": round(int(j["format"]["size"]) / 1e6, 2),
+                "lufs": loud[-1] if loud else "?"}
+    res["split"], res["whole"] = facts(split), facts(single)
+    log = os.path.join(WORK, "proof_psnr.log")
+    r = sh(["ffmpeg", "-hide_banner", "-nostats", "-i", split, "-i", single, "-lavfi",
+            f"[0:v][1:v]ssim;[0:v][1:v]psnr=stats_file={os.path.basename(log)}", "-f", "null", "-"], cwd=WORK, timeout=1800)
+    mm = re.search(r"SSIM .*All:([\d.]+)", r.stderr)
+    res["ssim"] = float(mm.group(1)) if mm else None
+    mm = re.search(r"PSNR .*average:([\d.inf]+) min:([\d.inf]+)", r.stderr)
+    res["psnr_avg"], res["psnr_min"] = (mm.group(1), mm.group(2)) if mm else (None, None)
+    try:
+        rows = [(float(re.search(r"psnr_avg:([\d.inf]+)", l).group(1)), int(re.search(r"n:(\d+)", l).group(1))) for l in open(log)]
+        res["worst_frames"] = [{"frame": n, "psnr": v} for v, n in sorted(rows)[:3]]
+    except Exception:  # noqa: BLE001
+        pass
+    pa, pb = (np.frombuffer(sh_bytes(["ffmpeg", "-v", "error", "-i", f, "-ac", "1", "-ar", "48000", "-f", "s16le", "-"]), np.int16).astype(np.float64)
+              for f in (split, single))
+    n = min(len(pa), len(pb))
+    if n:
+        d = pa[:n] - pb[:n]
+        res["sound"] = {"samples": [len(pa), len(pb)], "max_diff": int(np.abs(d).max()),
+                        "diff_db": round(float(20 * np.log10(max(1e-9, np.sqrt((d ** 2).mean())) / 32768)), 1)}
+    return res
+
+
+def after_render(S, out, done):
+    """The clip is rendered: checks, the picture check, and what the bot can fix itself. A fix on a split render goes
+    back to the render machines (stage "join2" finishes it); otherwise the clip is sent from here."""
+    pay, manifest, flags = S["pay"], S["manifest"], S["flags"]
+    spec = manifest["snippets"][0]
+    with c.Step("checks"):
+        checks = {"render": (done[-1] if done else "?").split("|", 1)[-1].strip()}
+        probe = os.path.join(WORK, "lang.wav")
+        sh(["ffmpeg", "-y", "-v", "error", "-i", out, "-t", "12", "-ac", "1", "-ar", "16000", probe])
+        _, info = whisper().transcribe(probe, beam_size=1)
+        checks["language"] = f"{info.language} {info.language_probability:.2f}"
+        if info.language != "en":
+            flags.append({"t": 0, "text": "", "why": f"the first 12 s sound like '{info.language}', not English: check the audio track"})
+        checks["seconds"] = round(duration(out), 1)
+        checks["mb"] = round(os.path.getsize(out) / 1e6, 1)
+        checks["cut_warnings"] = S["warns"][:6]
+        if S.get("of"):
+            checks["machines"] = S["of"]
+        if S.get("proof_result"):
+            checks["proof"] = S["proof_result"]
     # The clip is made. From here a refused or failed writing step never throws it away (28 Nov: a limit at the
     # picture check lost a finished render): the picture check is skipped with a note, captions fall back to the template.
     problems, self_fixed = [], []
@@ -1024,6 +1128,17 @@ def main():
     # Picture problems the bot can fix itself are fixed and the clip rendered again, once (25 Dec 2026): the editor
     # gets the fixed clip with a line on what was done; anything it can't fix stays a flag.
     changes = auto_fix(spec, problems, checks["seconds"]) if problems and pay.get("auto_fix", True) else []
+    if changes and S.get("of"):
+        # the fixed version is rendered on the machines too; the first version travels along in case that fails
+        json.dump(manifest, open(os.path.join(SERMON, "snippets.json"), "w", encoding="utf-8"), indent=1, ensure_ascii=False)
+        shutil.copy(out, os.path.join(WORK, "clip_before_fix.mp4"))
+        S.update(steps=c.STEPS, usage=c.USAGE, checks=checks, problems=problems, fix_done=[ch["done"] for ch in changes],
+                 fix_left=[p for p in problems if not any(p is x for ch in changes for x in ch["for"])])
+        c.report("progress", clip=S["clip_id"], note=f"fixing the picture, rendering again on {S['of']} machines")
+        parts.hand_over(S, SERMON, "fix", ["snippets.json"], {"fix": "1"})
+        parts.pack(SERMON, "first", ["work/clip_before_fix.mp4"])
+        c.log("picture fix handed to the render machines")
+        return
     if changes:
         keep = os.path.join(WORK, "clip_before_fix.mp4")
         try:
@@ -1031,9 +1146,9 @@ def main():
                 shutil.copy(out, keep)
                 json.dump(manifest, open(os.path.join(SERMON, "snippets.json"), "w", encoding="utf-8"), indent=1, ensure_ascii=False)
                 os.utime(os.path.join(WORK, NAME + ".track.npz"))
-                r = sh([sys.executable, PM, "render", SERMON, NAME], cwd=CL, timeout=3600, env=dict(os.environ, DO_NOT_TRACK="1"))
-                if r.returncode != 0 or not os.path.exists(out) or duration(out) < checks["seconds"] - 2:
-                    raise RuntimeError("the fixed render failed: " + (r.stdout + r.stderr)[-300:])
+                render_whole()
+                if duration(out) < checks["seconds"] - 2:
+                    raise RuntimeError("the fixed render came out short")
                 checks["mb"] = round(os.path.getsize(out) / 1e6, 1)
             before = problems
             self_fixed = [ch["done"] for ch in changes]
@@ -1049,6 +1164,41 @@ def main():
             self_fixed = []
             checks["fix_failed"] = f"{type(e).__name__}: {str(e)[:200]}"
     checks["self_fixed"] = self_fixed
+    deliver(S, out, checks, problems, self_fixed)
+
+
+def after_fix(S):
+    """Stage "join2": the fixed version's pieces are back from the machines. Joined, looked at again and sent; if the
+    fix failed anywhere, the first version is sent instead (it travelled along)."""
+    out, keep, checks = os.path.join(SERMON, "clips", NAME + ".mp4"), os.path.join(WORK, "clip_before_fix.mp4"), S["checks"]
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    try:
+        with c.Step(f"fix: join {S['of']} machines' pieces"):
+            join_parts()
+            if duration(out) < checks["seconds"] - 2:
+                raise RuntimeError("the fixed render came out short")
+            checks["mb"] = round(os.path.getsize(out) / 1e6, 1)
+        self_fixed = S["fix_done"]
+        with c.Step("look again"):
+            try:
+                problems = look(out)
+            except Exception:  # noqa: BLE001
+                problems = S["fix_left"]
+    except Exception as e:  # noqa: BLE001
+        c.log("the fix didn't render: keeping the first version")
+        shutil.copy(keep, out)
+        self_fixed, problems = [], S["problems"]
+        checks["fix_failed"] = f"{type(e).__name__}: {str(e)[:200]}"
+    checks["self_fixed"] = self_fixed
+    deliver(S, out, checks, problems, self_fixed)
+
+
+def deliver(S, out, checks, problems, self_fixed):
+    """Captions, the private YouTube upload, the clip into the editor's chat, the report to the bot."""
+    pay, m, fmt, clip_id, plan, manifest, ranges, a = (S[k] for k in ("pay", "m", "fmt", "clip_id", "plan", "manifest", "ranges", "a"))
+    words, fixed, flags, n_fix, n_issue, n_shots, moved, ctx_on, plan_qa = (
+        S[k] for k in ("words", "fixed", "flags", "n_fix", "n_issue", "n_shots", "moved", "ctx_on", "plan_qa"))
+    spec, cap_qa = manifest["snippets"][0], {}
     with c.Step("captions"):
         try:
             caps = captions(spec, fixed, pay, m, cap_qa)
@@ -1111,5 +1261,29 @@ def main():
     c.log("clip sent")
 
 
+
+
+def staged():
+    """One clip, one machine: main() does everything. A clip whose render is shared out comes back here on other
+    machines: MAKE_STAGE=join (the first render's pieces) and MAKE_STAGE=join2 (a picture fix's pieces)."""
+    stage = os.environ.get("MAKE_STAGE") or ""
+    if not stage:
+        return main()
+    S = parts.take_over(SERMON)
+    os.makedirs(WORK, exist_ok=True)
+    c.STEPS[:] = S.get("steps") or []                       # the earlier machines' steps and usage: one timing line
+    c.USAGE.update(S.get("usage") or {})
+    os.utime(os.path.join(WORK, NAME + ".track.npz"))       # newer than the cut: the framing is not redone
+    if stage == "join2":
+        return after_fix(S)
+    c.STEPS.append({"step": f"render on {S['of']} machines", "s": round(time.time() - S["t_handed"]), "ok": True})
+    with c.Step("join"):
+        done = join_parts()
+    if S.get("proof"):
+        with c.Step("proof: the whole render on one machine, compared"):
+            S["proof_result"] = proof(os.path.join(SERMON, "clips", NAME + ".mp4"))
+    after_render(S, os.path.join(SERMON, "clips", NAME + ".mp4"), done)
+
+
 if __name__ == "__main__":
-    c.guarded(main)
+    c.guarded(staged)

@@ -1,6 +1,9 @@
 # The studio's cloud jobs, started by the bot (Cloudflare Worker) through the GitHub API.
 # Inputs carry only the kind and the bot's job id: the job's details come from the bot, so nothing private is in this
-# public repo's run list or logs. Logs print step names and times only. Media never become run artifacts.
+# public repo's run list or logs. Logs print step names and times only. Media never become READABLE run artifacts:
+# a clip's render is shared over several machines (run = prepare, render = the pieces, join = put together, check,
+# send; render2 + join2 only when the bot fixes a picture problem itself), and what travels between them is
+# AES-256 encrypted with a key made from RUNNER_SECRET (studio/runner/parts.py), deleted when the clip is sent.
 #   gh workflow run studio.yml -f kind=make -f job=<id>
 name: studio
 run-name: "${{ inputs.kind }} ${{ inputs.job }}"
@@ -32,6 +35,9 @@ jobs:
   run:
     runs-on: ubuntu-latest
     timeout-minutes: ${{ inputs.kind == 'listen' && 355 || (inputs.kind == 'make' || inputs.kind == 'propose' || inputs.kind == 'seek') && 150 || 40 }}
+    outputs:
+      parts: ${{ steps.run.outputs.parts }}
+      of: ${{ steps.run.outputs.of }}
     steps:
       - name: Start clock
         run: echo "T0=$(date +%s)" >> "$GITHUB_ENV"
@@ -113,6 +119,7 @@ jobs:
           echo "SETUP_SECONDS=$(( $(date +%s) - T0 ))" >> "$GITHUB_ENV"
 
       - name: Run
+        id: run
         env:
           # the brand channel's YouTube sign-in (empty until it is set up: then nothing is uploaded)
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
@@ -122,6 +129,16 @@ jobs:
           case "$KIND" in propose|make|listen|scout|lfplan|seek) ;; *) echo "unknown kind"; exit 1;; esac
           python "studio/runner/$KIND.py"
 
+      - name: Hand over to the render machines (encrypted)
+        if: steps.run.outputs.parts != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: prep
+          path: ${{ runner.temp }}/handover/prep.bin
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
       - name: Tell the bot this job failed
         if: failure() || cancelled()
         env: { JOB_STATUS: "${{ job.status }}" }
@@ -129,3 +146,203 @@ jobs:
           curl -s -m 20 -X POST "$WORKER_URL/runner/report" -H "authorization: Bearer $RUNNER_SECRET" -H 'content-type: application/json' \
             -H 'user-agent: portion-studio-runner/1.0' \
             -d "{\"job\":\"$JOB_ID\",\"stage\":\"failed\",\"run_id\":\"$GITHUB_RUN_ID\",\"reason\":\"the cloud job ended: $JOB_STATUS\"}" > /dev/null || true
+
+  # ---- a clip's render, shared out (only when the prepare job asked for it) ----
+  render:
+    needs: run
+    if: needs.run.outputs.parts != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        part: ${{ fromJSON(needs.run.outputs.parts) }}
+    env:
+      PART: ${{ matrix.part }}
+      PARTS_OF: ${{ needs.run.outputs.of }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/tools
+      - uses: actions/download-artifact@v4
+        with:
+          name: prep
+          path: ${{ runner.temp }}/taken
+      - name: Render this machine's pieces
+        run: python studio/runner/make_part.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ matrix.part }}
+          path: ${{ runner.temp }}/handover/part-${{ matrix.part }}.bin
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+      - name: Tell the bot a render machine failed
+        if: failure()
+        run: |
+          curl -s -m 20 -X POST "$WORKER_URL/runner/report" -H "authorization: Bearer $RUNNER_SECRET" -H 'content-type: application/json' \
+            -H 'user-agent: portion-studio-runner/1.0' \
+            -d "{\"job\":\"$JOB_ID\",\"stage\":\"failed\",\"run_id\":\"$GITHUB_RUN_ID\",\"reason\":\"the cloud job ended: a render machine failed\"}" > /dev/null || true
+
+  join:
+    needs: [run, render]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: write        # to delete the encrypted hand-overs once the clip is sent
+    outputs:
+      fix: ${{ steps.run.outputs.fix }}
+    env:
+      MAKE_STAGE: join
+    steps:
+      - uses: actions/checkout@v5
+      - name: Playbook (private)
+        uses: actions/checkout@v5
+        with:
+          repository: AyoVictour/portion-playbook
+          ssh-key: ${{ secrets.PLAYBOOK_KEY }}
+          path: playbook
+      - uses: ./.github/actions/tools
+        with:
+          full: "1"
+      - uses: actions/download-artifact@v4
+        with:
+          name: prep
+          path: ${{ runner.temp }}/taken
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: part-*
+          path: ${{ runner.temp }}/taken
+          merge-multiple: true
+      - name: Run
+        id: run
+        env:
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+        run: python studio/runner/make.py
+      - name: Hand the picture fix to the render machines (encrypted)
+        if: steps.run.outputs.fix == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fix
+          path: ${{ runner.temp }}/handover/fix.bin
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+      - name: The first version travels along (encrypted)
+        if: steps.run.outputs.fix == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: first
+          path: ${{ runner.temp }}/handover/first.bin
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+      - name: Tell the bot this job failed
+        if: failure() || cancelled()
+        env: { JOB_STATUS: "${{ job.status }}" }
+        run: |
+          curl -s -m 20 -X POST "$WORKER_URL/runner/report" -H "authorization: Bearer $RUNNER_SECRET" -H 'content-type: application/json' \
+            -H 'user-agent: portion-studio-runner/1.0' \
+            -d "{\"job\":\"$JOB_ID\",\"stage\":\"failed\",\"run_id\":\"$GITHUB_RUN_ID\",\"reason\":\"the cloud job ended: $JOB_STATUS\"}" > /dev/null || true
+      - name: Delete the hand-overs
+        if: always() && steps.run.outputs.fix != '1'
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          for id in $(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].id'); do
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" > /dev/null || true
+          done
+
+  # ---- only when the bot's own picture check found something it can fix: the fixed version, rendered the same way ----
+  render2:
+    needs: [run, join]
+    if: needs.join.outputs.fix == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        part: ${{ fromJSON(needs.run.outputs.parts) }}
+    env:
+      PART: ${{ matrix.part }}
+      PARTS_OF: ${{ needs.run.outputs.of }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/tools
+      - uses: actions/download-artifact@v4
+        with:
+          name: prep
+          path: ${{ runner.temp }}/taken
+      - uses: actions/download-artifact@v4
+        with:
+          name: fix
+          path: ${{ runner.temp }}/taken
+      - name: Render this machine's pieces
+        run: python studio/runner/make_part.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fix-part-${{ matrix.part }}
+          path: ${{ runner.temp }}/handover/part-${{ matrix.part }}.bin
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+
+  join2:
+    needs: [run, join, render2]
+    if: ${{ !cancelled() && needs.join.outputs.fix == '1' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: write
+    env:
+      MAKE_STAGE: join2
+    steps:
+      - uses: actions/checkout@v5
+      - name: Playbook (private)
+        uses: actions/checkout@v5
+        with:
+          repository: AyoVictour/portion-playbook
+          ssh-key: ${{ secrets.PLAYBOOK_KEY }}
+          path: playbook
+      - uses: ./.github/actions/tools
+        with:
+          full: "1"
+      - uses: actions/download-artifact@v4
+        with:
+          name: prep
+          path: ${{ runner.temp }}/taken
+      - uses: actions/download-artifact@v4
+        with:
+          name: fix
+          path: ${{ runner.temp }}/taken
+      - uses: actions/download-artifact@v4
+        with:
+          name: first
+          path: ${{ runner.temp }}/taken
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: fix-part-*
+          path: ${{ runner.temp }}/taken
+          merge-multiple: true
+      - name: Run
+        env:
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+        run: python studio/runner/make.py
+      - name: Tell the bot this job failed
+        if: failure() || cancelled()
+        env: { JOB_STATUS: "${{ job.status }}" }
+        run: |
+          curl -s -m 20 -X POST "$WORKER_URL/runner/report" -H "authorization: Bearer $RUNNER_SECRET" -H 'content-type: application/json' \
+            -H 'user-agent: portion-studio-runner/1.0' \
+            -d "{\"job\":\"$JOB_ID\",\"stage\":\"failed\",\"run_id\":\"$GITHUB_RUN_ID\",\"reason\":\"the cloud job ended: $JOB_STATUS\"}" > /dev/null || true
+      - name: Delete the hand-overs
+        if: always()
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          for id in $(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].id'); do
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" > /dev/null || true
+          done

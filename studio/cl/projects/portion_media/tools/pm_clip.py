@@ -670,7 +670,24 @@ def frame(sermon, name):
     print(f"FRAMED {name}: {len(shots)} shots, sheet {sheet}, audit {name}_audit.jpg (check every tile)")
 
 
-def render(sermon, name):
+def part_ranges(n, fps, seconds=4.0):
+    """The clip's frames as equal pieces of about `seconds` each: [(first frame, one past the last), ...]."""
+    k = max(1, int(round(n / fps / seconds)))
+    edges = [int(round(i * n / k)) for i in range(k + 1)]
+    return [(edges[i], edges[i + 1]) for i in range(k) if edges[i + 1] > edges[i]]
+
+
+def part_file(work, name, f0, base=False):
+    return os.path.join(work, "parts", f"{name}_{'base_' if base else ''}{f0:06d}.mp4")
+
+
+def render(sermon, name, machine=None):
+    """The whole clip on this machine, or with machine=(m, of) only this machine's share of it: the clip is split into
+    pieces of about 4 s (part_ranges), machine m of `of` takes every of-th piece (so slow and fast stretches mix),
+    and each piece goes through the SAME two encodes with the same settings as the whole clip would, picture only,
+    into work/parts/. Every time-dependent thing (subtitles, hook bar, progress bar, end card, loop seam, the tail's
+    push-in) is drawn from the piece's real place in the clip. `join` then puts the pieces together without
+    re-encoding and adds the sound, which is always made once for the whole clip."""
     manifest, s = load_snippet(sermon, name)
     work = os.path.join(sermon, "work")
     clip = os.path.join(work, name + "_cut.mp4")
@@ -709,16 +726,12 @@ def render(sermon, name):
     ass_name = name + ".pm.ass"
     open(os.path.join(work, ass_name), "w", encoding="utf-8").write(build_ass(words, s, duration))
 
-    loud = xf.measure_loudness(clip)
-    loudnorm = (f"loudnorm=I=-14:TP=-1.5:LRA=11:measured_I={loud['input_i']}:measured_TP={loud['input_tp']}:"
-                f"measured_LRA={loud['input_lra']}:measured_thresh={loud['input_thresh']}:"
-                f"offset={loud['target_offset']}:linear=true")
     rate = pl.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=r_frame_rate",
                    "-of", "csv=p=0", clip]).stdout.strip()
     fonts_rel = os.path.relpath(BRAND_FONTS, work).replace("\\", "/")
     inputs = ["-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{W}x{H}", "-r", rate, "-i", "-",
               "-i", os.path.abspath(clip), "-loop", "1", "-framerate", rate, "-i", os.path.abspath(shade)]
-    graph = "[0:v]unsharp=5:5:0.4:5:5:0[s0];[s0][2:v]overlay=0:0:shortest=1[b0]"
+    graph = "[0:v]__HEAD__unsharp=5:5:0.4:5:5:0[s0];[s0][2:v]overlay=0:0:shortest=1[b0]"
     last = "b0"
     for i, (p, t0, t1) in enumerate(cards):
         inputs += ["-loop", "1", "-framerate", rate, "-t", f"{duration:.3f}", "-i", os.path.abspath(p)]
@@ -731,18 +744,26 @@ def render(sermon, name):
         inputs += ["-i", os.path.abspath(hb)]
         graph += f";[{3 + len(cards)}:v]crop={W}:{topbar}:0:0[hb];[{last}][hb]overlay=0:0:eof_action=repeat[hbo]"
         last = "hbo"
-    # soft-loop ending (decisions.md): the last line lands, a short natural pause, then a 0.3 s audio fade
-    # let it land (the editor, 2026-09-27): the tail holds the pause / the congregation's response, faded over 1 s
-    fade = f"afade=t=out:st={max(0.0, duration - 1.0):.3f}:d=1.0"
-    graph += f";[{last}]subtitles={ass_name}:fontsdir={fonts_rel},format=yuv420p[v];[1:a]{loudnorm},{fade},aresample=48000[aout]"
-
+    graph += f";[{last}]subtitles={ass_name}:fontsdir={fonts_rel},format=yuv420p__TAIL__[v]"
+    venc = ["-c:v", "libx264", "-preset", "medium", "-crf", "14", "-profile:v", "high"]
     base = os.path.join(work, name + "_base.mp4")          # everything but logo + progress bar, near-lossless
-    partial = base[:-4] + ".partial.mp4"
-    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *inputs, "-filter_complex", graph,
-           "-map", "[v]", "-map", "[aout]", "-shortest", "-c:v", "libx264", "-preset", "medium", "-crf", "14",
-           "-profile:v", "high", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", os.path.abspath(partial)]
     log = open(os.path.join(work, name + ".pm.ffmpeg.log"), "w")
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=log, cwd=work)
+
+    def encoder(f0=None):
+        """ffmpeg for the whole clip (with its sound), or for the piece that starts at frame f0 (picture only: its
+        frames are stamped with their real time in the clip, so every filter draws what the whole render would)."""
+        if f0 is None:
+            g = graph.replace("__HEAD__", "").replace("__TAIL__", "") + ";" + base_audio(clip, duration)
+            target = base[:-4] + ".partial.mp4"
+            tail = ["-map", "[v]", "-map", "[aout]", "-shortest", *venc, "-c:a", "aac", "-b:a", "192k"]
+        else:
+            g = graph.replace("__HEAD__", f"setpts=(N+{f0})/FRAME_RATE/TB,").replace("__TAIL__", ",setpts=PTS-STARTPTS")
+            target = part_file(work, name, f0, base=True)[:-4] + ".partial.mp4"
+            tail = ["-map", "[v]", "-an", *venc]
+        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *inputs, "-filter_complex", g, *tail,
+               "-movflags", "+faststart", os.path.abspath(target)]
+        return subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=log, cwd=work), target
+
     cap = cv2.VideoCapture(clip)
     # wide room shots (framing "fit_shots"): show the whole 16:9 picture as a band over a blurred, darkened copy of
     # itself, instead of a 9:16 crop where the speaker is a tiny figure (T30 devotion, 2026-10-02)
@@ -803,18 +824,18 @@ def render(sermon, name):
             else:
                 m = (g > 110).astype(np.uint8) * 255
             logo_masks.append(cv2.dilate(m, np.ones((3, 3), np.uint8), iterations=2))
-    for i in range(a["n"]):
-        ok, img = cap.read()
-        if not ok:
-            break
+    state = {"split_last": None}
+
+    def picture(i, img):
+        """Frame i of the finished picture (before the text layers), from source frame `img`."""
         for (bx0, by0, bx1, by1), m in zip(logo_boxes, logo_masks):
             img[by0:by1, bx0:bx1] = cv2.inpaint(img[by0:by1, bx0:bx1], m, 5, cv2.INPAINT_TELEA)
         if i < len(mono) and mono[i]:
             img = cv2.cvtColor(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
         if split:
             ok2, top = split_cap.read()
-            top = top if ok2 else split_last
-            split_last = top
+            top = top if ok2 else state["split_last"]
+            state["split_last"] = top
             if i < len(mono) and mono[i]:
                 top = cv2.cvtColor(cv2.cvtColor(top, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
             pic = np.vstack([cv2.resize(top, (W, split_top_h), interpolation=cv2.INTER_AREA),
@@ -822,8 +843,7 @@ def render(sermon, name):
             if move:
                 pic = tail_move(pic, i / fps, last_word, t_card, duration, split_top_h * 0.5)
             canvas[topbar:topbar + pic.shape[0]] = pic
-            proc.stdin.write(canvas.tobytes())
-            continue
+            return canvas
         if topbar and not (i < len(fit) and fit[i]):
             x = int(min(max(int(x0[i]) + CROP_W // 2 - bar_w // 2, 0), rf.SRC_W - bar_w))
             src = img[tb_y:tb_y + int(round(vid_h / tb_scale)), x:x + bar_w]
@@ -831,8 +851,7 @@ def render(sermon, name):
             if move:
                 pic = tail_move(pic, i / fps, last_word, t_card, duration, vid_h * 0.3)
             canvas[topbar:topbar + vid_h] = pic
-            proc.stdin.write(canvas.tobytes())
-            continue
+            return canvas
         if i < len(fit) and fit[i]:
             bg = cv2.resize(img[:, (rf.SRC_W - CROP_W) // 2:(rf.SRC_W + CROP_W) // 2], (W // 8, H // 8), interpolation=cv2.INTER_AREA)
             bg = cv2.resize(cv2.GaussianBlur(bg, (0, 0), 6), (W, H), interpolation=cv2.INTER_LINEAR)
@@ -840,20 +859,73 @@ def render(sermon, name):
             bg[band_y:band_y + band_h] = cv2.resize(img, (W, band_h), interpolation=cv2.INTER_AREA)
             if move:
                 bg = tail_move(bg, i / fps, last_word, t_card, duration, H * 0.4)
-            proc.stdin.write(bg.tobytes())
-            continue
+            return bg
         x = int(x0[i])
         out = cv2.resize(img[:, x:x + CROP_W], (W, H), interpolation=cv2.INTER_LANCZOS4)
         if move:
             out = tail_move(out, i / fps, last_word, t_card, duration, H * 0.35)
-        proc.stdin.write(out.tobytes())
+        return out
+
+    def run(f0, f1, pos, enc_f0):
+        """Frames f0..f1 through one encoder; `pos` = the next source frame the reader will give. Returns the file."""
+        proc, target = encoder(enc_f0)
+        while pos < f0:                                  # frames of other pieces: decoded and dropped, never drawn
+            cap.grab()
+            if split:
+                split_cap.grab()
+            pos += 1
+        for i in range(f0, f1):
+            ok, img = cap.read()
+            if not ok:
+                break
+            proc.stdin.write(picture(i, img).tobytes())
+        proc.stdin.close()
+        if proc.wait() != 0:
+            sys.exit("ffmpeg failed, see " + log.name)
+        return target
+
+    if machine is None:
+        partial = run(0, a["n"], 0, None)
+        cap.release()
+        log.close()
+        os.replace(partial, base)
+        variants(sermon, name)
+        return
+    m, of = machine
+    parts = part_ranges(a["n"], fps)
+    mine = [p for k, p in enumerate(parts) if k % of == m]
+    os.makedirs(os.path.join(work, "parts"), exist_ok=True)
+    # the loop seam fades the clip's very first finished frame in over its last 0.6 s: a machine that holds that
+    # stretch makes the first piece's base too (the same encode the first piece's own machine does), to take it from
+    seam = s.get("loop_seam", True) and any(f1 / fps > duration - 0.6 for _, f1 in mine)
+    todo = sorted(set(mine) | ({parts[0]} if seam else set()))
+    pos, made = 0, {}
+    for f0, f1 in todo:
+        partial = run(f0, f1, pos, f0)
+        pos = f1
+        made[f0] = part_file(work, name, f0, base=True)
+        os.replace(partial, made[f0])
     cap.release()
-    proc.stdin.close()
-    if proc.wait() != 0:
-        sys.exit("ffmpeg failed, see " + log.name)
     log.close()
-    os.replace(partial, base)
-    variants(sermon, name)
+    first = os.path.join(work, name + "_first.png")
+    if seam:
+        pl.run(["ffmpeg", "-y", "-v", "error", "-i", made[parts[0][0]], "-frames:v", "1", first])
+    for f0, f1 in mine:
+        variants(sermon, name, part=(f0, f1, a["n"], fps))
+    print(f"PARTS {name}: machine {m + 1} of {of} made {len(mine)} of {len(parts)} pieces")
+
+
+def base_audio(clip, duration):
+    """The clip's sound as the base render makes it: loudness set to -14 LUFS from a measured first pass, the tail
+    faded over its last second. One filter chain ("[1:a]...[aout]") used by the whole render and by `join`."""
+    loud = xf.measure_loudness(clip)
+    loudnorm = (f"loudnorm=I=-14:TP=-1.5:LRA=11:measured_I={loud['input_i']}:measured_TP={loud['input_tp']}:"
+                f"measured_LRA={loud['input_lra']}:measured_thresh={loud['input_thresh']}:"
+                f"offset={loud['target_offset']}:linear=true")
+    # soft-loop ending (decisions.md): the last line lands, a short natural pause, then a 0.3 s audio fade
+    # let it land (the editor, 2026-09-27): the tail holds the pause / the congregation's response, faded over 1 s
+    fade = f"afade=t=out:st={max(0.0, duration - 1.0):.3f}:d=1.0"
+    return f"[1:a]{loudnorm},{fade},aresample=48000[aout]"
 
 
 END_CTA = "Follow for a daily portion of the Word."
@@ -958,18 +1030,26 @@ def end_card(work, name, start, dur, fps, opts=None):
     return folder
 
 
-def variants(sermon, name):
+def variants(sermon, name, part=None):
     """The finished clip: base render + progress bar + the Portion Media logo at the bottom, one file for every
-    platform (the editor, 2026-09-26: one branded file instead of per-platform handle rows)."""
+    platform (the editor, 2026-09-26: one branded file instead of per-platform handle rows).
+    part=(f0, f1, n, fps): the same for one piece of a clip rendered over several machines (see render): picture
+    only, every timed layer placed by the piece's real time in the clip; `join` adds the sound."""
     work = os.path.join(sermon, "work")
     base, clip = os.path.join(work, name + "_base.mp4"), os.path.join(work, name + "_cut.mp4")
     out_dir = os.path.join(sermon, "clips")
     os.makedirs(out_dir, exist_ok=True)
-    dur = clip_seconds(base)
+    if part:
+        f0, f1, n_all, fps_all = part
+        src, dur = part_file(work, name, f0, base=True), n_all / fps_all
+        t_end = f1 / fps_all
+        head = f"[0:v]setpts=PTS+{f0 / fps_all:.6f}/TB,split[pa][pb]"
+    else:
+        src, dur, t_end, head = base, clip_seconds(base), None, "[0:v]split[pa][pb]"
     # progress bar between subtitles and logo: faint Linen track, Gilt fill growing with time
     # (the editor 2026-09-25: the hook plays twice, so show that the clip is moving on, not looping)
     bw, bh, bx, by = SAFE["right"] - SAFE["left"], 6, SAFE["left"], 1164
-    progress = (f"[0:v]split[pa][pb];[pb]crop={bw}:{bh}:{bx}:{by},drawbox=0:0:{bw}:{bh}:0xEEF0EA@0.26:fill,"
+    progress = (f"{head};[pb]crop={bw}:{bh}:{bx}:{by},drawbox=0:0:{bw}:{bh}:0xEEF0EA@0.26:fill,"
                 f"format=rgba[track];color=c=0xE3A93B:s={bw}x{bh}:r=30,format=rgba[fill];"
                 f"[track][fill]overlay=x='-{bw}+{bw}*t/{dur:.3f}':y=0:shortest=1[bar];[pa][bar]overlay={bx}:{by}[pv]")
     logo = Image.open(os.path.join(BRAND, "assets", "video",
@@ -984,57 +1064,122 @@ def variants(sermon, name):
     pill.save(bug)
     bw_px, bh_px = pill.size
     bug_x, bug_y = (W - bw_px) // 2, SAFE["bottom"] - bh_px - 2
-    out = os.path.join(out_dir, f"{name}.mp4")
+    out = part_file(work, name, part[0]) if part else os.path.join(out_dir, f"{name}.mp4")
     graph = f"{progress};[pv][1:v]overlay={bug_x}:{bug_y}:shortest=1[bv]"
-    extra, top = [], "bv"
-    audio = ["-map", "0:a", "-c:a", "copy"]
+    extra, top, n_in = [], "bv", 2
+    audio = ["-an"] if part else ["-map", "0:a", "-c:a", "copy"]
     _, s = load_snippet(sermon, name)
     if s.get("end_card", True):
         # starts just after the last spoken word, never over speech; at most the last 3 s
         fps = float(eval(pl.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=r_frame_rate",
-                                 "-of", "csv=p=0", base]).stdout.strip()))
+                                 "-of", "csv=p=0", src]).stdout.strip()))
         last = max(w["end"] for w in json.load(open(os.path.join(work, name + ".final.json"), encoding="utf-8"))["words"])
         start = card_start(s, last, dur)
-        if dur - start < 1.2:
+        if dur - start < 1.2 and not part:
             print(f"END CARD: only {dur - start:.2f}s of pause after the last word; add \"hold\" for a full card")
         if dur - start > 0.5:
-            folder = end_card(work, name, start, dur - start, fps, s.get("end_card"))
-            extra = ["-framerate", f"{fps:g}", "-i", os.path.join(folder, "%04d.png")]
             graph = graph.replace("[pv][1:v]overlay", f"[1:v]format=rgba,fade=t=out:st={start + 0.3:.3f}:d=0.6:alpha=1[bug];[pv][bug]overlay")
-            graph += f";[2:v]setpts=PTS+{start:.3f}/TB[ec];[bv][ec]overlay=0:0:eof_action=pass[be]"
-            top = "be"
+            if not part or t_end > start:             # a piece that ends before the card has nothing of it to draw
+                folder = end_card(work, name, start, dur - start, fps, s.get("end_card"))
+                extra = ["-framerate", f"{fps:g}", "-i", os.path.join(folder, "%04d.png")]
+                graph += f";[{n_in}:v]setpts=PTS+{start:.3f}/TB[ec];[bv][ec]overlay=0:0:eof_action=pass[be]"
+                top, n_in = "be", n_in + 1
             # the sonic logo (tools/sonic_logo.py) is timed to the card: whoosh as the halves glide, chime at the lock
             sonic = os.path.join(BRAND, "assets", "audio", "portion_sonic_logo.wav")
-            if os.path.exists(sonic):
-                ms = int(start * 1000)
+            if os.path.exists(sonic) and not part:
                 extra += ["-i", sonic]
-                graph += (f";[3:a]aresample=48000,adelay={ms}|{ms}[sl];[0:a]aresample=48000[da];"
-                          f"[da][sl]amix=inputs=2:duration=first:normalize=0[a]")
+                graph += ";" + sonic_mix(n_in, 0, start)
+                n_in += 1
                 audio = ["-map", "[a]", "-c:a", "aac", "-b:a", "192k"]
     # s["loop_seam"]: the clip's own first frame fades in over the last 0.6 s, so the platform's replay looks continuous
     # (rewatches are a strong ranking signal; the editor 2026-10-08 asked for endings that make people stay)
-    if s.get("loop_seam", True):
+    if s.get("loop_seam", True) and (not part or t_end > dur - 0.6):
         first = os.path.join(work, name + "_first.png")
-        pl.run(["ffmpeg", "-y", "-v", "error", "-i", base, "-frames:v", "1", first])
-        k = 2 + (1 if extra else 0) + (1 if any(x.endswith(".wav") for x in extra) else 0)
+        if not part:
+            pl.run(["ffmpeg", "-y", "-v", "error", "-i", base, "-frames:v", "1", first])
         extra += ["-loop", "1", "-t", f"{dur:.3f}", "-i", first]
-        graph += (f";[{k}:v]format=rgba,fade=t=in:st={dur - 0.6:.3f}:d=0.6:alpha=1[ls];"
+        graph += (f";[{n_in}:v]format=rgba,fade=t=in:st={dur - 0.6:.3f}:d=0.6:alpha=1[ls];"
                   f"[{top}][ls]overlay=0:0:enable='gte(t,{dur - 0.6:.3f})'[bl]")
         top = "bl"
-    graph += f";[{top}]format=yuv420p[o]"
-    pl.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", os.path.abspath(base), "-loop", "1",
-            "-i", os.path.abspath(bug), *extra, "-filter_complex", graph, "-map", "[o]", *audio[:2], "-c:v", "libx264",
-            "-preset", "medium", "-crf", "18", "-profile:v", "high", *audio[2:], "-movflags", "+faststart",
-            os.path.abspath(out)])
+    graph += f";[{top}]format=yuv420p{',setpts=PTS-STARTPTS' if part else ''}[o]"
+    r = pl.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", os.path.abspath(src), "-loop", "1",
+                "-i", os.path.abspath(bug), *extra, "-filter_complex", graph, "-map", "[o]", *audio[:2], "-c:v", "libx264",
+                "-preset", "medium", "-crf", "18", "-profile:v", "high", *audio[2:], "-movflags", "+faststart",
+                os.path.abspath(out)])
+    if part:
+        if not os.path.exists(out) or os.path.getsize(out) < 1000:
+            sys.exit(f"piece {part[0]} failed: " + ((getattr(r, "stderr", "") or "")[-600:]))
+        return
+    r = pl.verify(sermon, out, clip)
+    print(("DONE " if r["ok"] else "CHECK ") + f"{out} | {r['size']} | {r['duration']}s | {r['mb']}MB | {r['lufs']} LUFS | sheet: {r['sheet']}")
+
+
+def sonic_mix(k, a, start):
+    """Filter chain: input k (the sonic logo) laid over audio input a from `start` s, as "[a]"."""
+    ms = int(start * 1000)
+    return (f"[{k}:a]aresample=48000,adelay={ms}|{ms}[sl];[{a}:a]aresample=48000[da];"
+            f"[da][sl]amix=inputs=2:duration=first:normalize=0[a]")
+
+
+def setup(sermon, name):
+    """What a split render needs made once, on the machine that has the motion tools: the animated hook bar."""
+    _, s = load_snippet(sermon, name)
+    work = os.path.join(sermon, "work")
+    saved = np.load(os.path.join(work, name + ".track.npz"))
+    n, fps = int(saved["n"]), float(saved["fps"])
+    os.makedirs(os.path.join(work, "pm_layers"), exist_ok=True)
+    if motion_hook(s):
+        hook_bar(work, name, s, fps)
+    print(f"SETUP {name}: {n} frames at {fps:g} fps, {len(part_ranges(n, fps))} pieces")
+
+
+def join(sermon, name):
+    """The pieces every machine made (work/parts/) put together without re-encoding, plus the clip's sound, made
+    here once for the whole clip by the same two steps the whole render uses (base sound, then the sonic logo)."""
+    _, s = load_snippet(sermon, name)
+    work = os.path.join(sermon, "work")
+    clip = os.path.join(work, name + "_cut.mp4")
+    saved = np.load(os.path.join(work, name + ".track.npz"))
+    n, fps = int(saved["n"]), float(saved["fps"])
+    dur = n / fps
+    parts = part_ranges(n, fps)
+    files = [part_file(work, name, f0) for f0, _ in parts]
+    gone = [f for f in files if not os.path.exists(f)]
+    if gone:
+        sys.exit(f"{len(gone)} of {len(parts)} pieces are missing (first: {os.path.basename(gone[0])})")
+    lst = os.path.join(work, "parts", name + ".txt")
+    open(lst, "w", encoding="utf-8").write("".join("file '" + os.path.abspath(f).replace("\\", "/") + "'\n" for f in files))
+    snd = os.path.join(work, name + "_base_audio.mp4")
+    pl.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", clip, "-i", clip, "-filter_complex",
+            base_audio(clip, dur), "-map", "[aout]", "-t", f"{dur:.6f}", "-c:a", "aac", "-b:a", "192k",
+            "-movflags", "+faststart", snd])
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", lst, "-i", snd]
+    audio = ["-map", "1:a", "-c:a", "copy"]
+    if s.get("end_card", True):
+        last = max(w["end"] for w in json.load(open(os.path.join(work, name + ".final.json"), encoding="utf-8"))["words"])
+        start = card_start(s, last, dur)
+        sonic = os.path.join(BRAND, "assets", "audio", "portion_sonic_logo.wav")
+        if dur - start > 0.5 and os.path.exists(sonic):
+            cmd += ["-i", sonic, "-filter_complex", sonic_mix(2, 1, start)]
+            audio = ["-map", "[a]", "-c:a", "aac", "-b:a", "192k"]
+    out_dir = os.path.join(sermon, "clips")
+    os.makedirs(out_dir, exist_ok=True)
+    out = os.path.join(out_dir, f"{name}.mp4")
+    pl.run(cmd + ["-map", "0:v", "-c:v", "copy", *audio, "-t", f"{dur:.6f}", "-movflags", "+faststart", os.path.abspath(out)])
     r = pl.verify(sermon, out, clip)
     print(("DONE " if r["ok"] else "CHECK ") + f"{out} | {r['size']} | {r['duration']}s | {r['mb']}MB | {r['lufs']} LUFS | sheet: {r['sheet']}")
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["cut", "transcribe", "words", "frame", "audit", "render", "variants"])
+    ap.add_argument("cmd", choices=["cut", "transcribe", "words", "frame", "audit", "render", "variants", "setup", "parts", "join"])
     ap.add_argument("sermon")
     ap.add_argument("name")
+    ap.add_argument("--machine", type=int, default=0, help="parts: this machine's number, from 0")
+    ap.add_argument("--of", type=int, default=1, help="parts: how many machines share the clip")
     a = ap.parse_args()
-    {"cut": cut, "transcribe": transcribe, "words": words, "frame": frame, "audit": audit, "render": render,
-     "variants": variants}[a.cmd](a.sermon, a.name)
+    if a.cmd == "parts":
+        render(a.sermon, a.name, machine=(a.machine, a.of))
+    else:
+        {"cut": cut, "transcribe": transcribe, "words": words, "frame": frame, "audit": audit, "render": render,
+         "variants": variants, "setup": setup, "join": join}[a.cmd](a.sermon, a.name)

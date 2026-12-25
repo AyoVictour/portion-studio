@@ -1,0 +1,61 @@
+# Tools for the machines that share one clip's render (studio.yml: render, join, render2, join2).
+# A render machine needs little (Python, the picture libraries, ffmpeg from this repo's cache); the join machine also
+# gets the writing helper's CLI and the Whisper model, because it checks the clip and writes its captions.
+name: tools
+description: Python, ffmpeg and the clip tools for a split render
+inputs:
+  full:
+    description: "1 = the join machine (writing helper + Whisper too)"
+    default: "0"
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v6
+      with:
+        python-version: "3.13"
+        cache: pip
+        cache-dependency-path: ${{ inputs.full == '1' && 'studio/requirements.txt' || 'studio/requirements-render.txt' }}
+
+    - if: inputs.full == '1'
+      uses: actions/setup-node@v5
+      with:
+        node-version: "24"
+
+    - name: Restore ffmpeg
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ runner.temp }}/ffc
+        key: ffmpeg-btbn-static-v2
+
+    - name: Tools
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        FULL: ${{ inputs.full }}
+      run: |
+        set -e
+        mkdir -p "$RUNNER_TEMP/ff"
+        if [ -x "$RUNNER_TEMP/ffc/ffmpeg" ] && "$RUNNER_TEMP/ffc/ffmpeg" -version > /dev/null 2>&1; then
+          sudo cp "$RUNNER_TEMP/ffc/ffmpeg" "$RUNNER_TEMP/ffc/ffprobe" /usr/local/bin/; echo "ffmpeg from cache"
+        elif FFN=$(gh release view latest -R BtbN/FFmpeg-Builds --json assets --jq '.assets[].name' 2>/dev/null \
+                   | grep -E '^ffmpeg-n[0-9.]+-latest-linux64-gpl-[0-9.]+\.tar\.xz$' | sort -V | tail -1) && [ -n "$FFN" ] \
+             && timeout 180 curl -sL --fail --retry 3 -o "$RUNNER_TEMP/ff/ff.tar.xz" "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/$FFN"; then
+          tar -xf "$RUNNER_TEMP/ff/ff.tar.xz" -C "$RUNNER_TEMP/ff" --strip-components=1
+          sudo cp "$RUNNER_TEMP/ff/bin/ffmpeg" "$RUNNER_TEMP/ff/bin/ffprobe" /usr/local/bin/; echo "ffmpeg from BtbN $FFN"
+        else
+          timeout 300 sudo apt-get -qq update; timeout 300 sudo apt-get -qq install -y --no-install-recommends ffmpeg > /dev/null
+        fi
+        REQ=studio/requirements-render.txt; [ "$FULL" = "1" ] && REQ="studio/requirements.txt requests"
+        for i in 1 2 3; do timeout 300 python -m pip install -q --timeout 60 --retries 5 $(for r in $REQ; do case "$r" in *.txt) echo "-r $r";; *) echo "$r";; esac; done) && break; echo "pip try $i failed"; sleep 5; done
+        if [ "$FULL" = "1" ]; then
+          for i in 1 2 3; do timeout 300 npm i -g --no-audit --no-fund @anthropic-ai/claude-code > /dev/null && break; echo "npm try $i failed"; sleep 5; done
+          command -v claude > /dev/null
+        fi
+        echo "cpus $(nproc), $(ffmpeg -version | head -1 | cut -d' ' -f1-3)"
+
+    - name: Whisper model cache
+      if: inputs.full == '1'
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/huggingface
+        key: whisper-models-v1-make
