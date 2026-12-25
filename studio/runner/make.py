@@ -362,7 +362,20 @@ def context_check(p, date=None):
     return bad
 
 
-def check_plan(ph, fmt, ev=None, ctx=False, date=None, heard="", state=None):
+TESTIMONY = re.compile(r"testimon|testif", re.I)
+NOT_THE_PREACHER = re.compile(r"\b(guest|member|sister|brother|congregant|testifier|unknown)\b", re.I)
+
+
+def is_testimony(mo):
+    """The picked moment is somebody's testimony told by that person (a member, a guest), not the preacher's own
+    words: the card's speaker is not the preacher and the card calls it a testimony (clip 18, 25 Dec 2026: a
+    woman's testimony went out under the pastor's name alone)."""
+    who = str(mo.get("speaker") or "")
+    said = " ".join(str(mo.get(k) or "") for k in ("why", "headline", "judge", "speaker"))
+    return bool(NOT_THE_PREACHER.search(who) and TESTIMONY.search(said))
+
+
+def check_plan(ph, fmt, ev=None, ctx=False, date=None, heard="", state=None, testimony=False):
     state = {} if state is None else state
 
     def check(p):
@@ -399,6 +412,9 @@ def check_plan(ph, fmt, ev=None, ctx=False, date=None, heard="", state=None):
             bad.append("hook_key must be one word of the headline")
         if text_width(p["end_line"], "Literata-SemiBoldItalic.ttf", 50) > 920 or len(p["end_line"]) > 40:
             bad.append(f"end_line too long: '{p['end_line']}' (at most about 35 characters)")
+        if testimony and "testimony" not in p["label"].lower():
+            bad.append("label: this clip is a member's or guest's testimony, so the label says so before the host's name: "
+                       "\"<programme> testimony \u00b7 <preacher>\", e.g. \"NSPPD testimony \u00b7 Pastor Jerry Eze\"")
         if text_width(p["label"], "Figtree-SemiBold.ttf", 34) > 852:
             bad.append("label too long")
         return bad
@@ -414,6 +430,10 @@ def plan_user(pay, m, ph, yt_text, examples):
     lines = [f"Sermon: {m.get('title')}", f"Channel: {m.get('channel')}", *when, *event_line(special_event(m.get("title"))),
              f"Preacher (as shown on screen): {(pay.get('preacher') or {}).get('label') or 'check the transcript and the channel'}",
              f"Format: {mo.get('format', 'short')}",
+             *([f"Who speaks in the picked moment (from its card): {mo.get('speaker')}"] if mo.get("speaker") else []),
+             *(["This is a member's or guest's testimony, told by that person: the label names the programme and says "
+                "\"testimony\" before the host's name, and the headline tells that person's story (never credit it to the preacher)."]
+               if is_testimony(mo) else []),
              f"The picked moment: hook \"{mo.get('hook_quote')}\"; idea for the headline: \"{mo.get('headline')}\"; why: {mo.get('why')}", ""]
     if examples:
         lines += ["Clips the editor approved (headline | hook lines | end line):"]
@@ -651,7 +671,26 @@ def frame_and_fit(spec):
         chin = float(np.percentile(chins, 90))
         if float(np.median(hs)) > 250 or tb["h"] + (chin - tb["src_y"]) * tb["scale"] > 1035:
             tb["scale"] = 0.85                                    # big close-ups: a little wider so the chin clears the subtitles
+        tb.update(clear_face(tb, top, chin))
     return fit, tb, len(shots)
+
+
+SUB_CLEAR = 1035       # output px: a chin above this line is clear of the subtitles (they start at 1045)
+
+
+def clear_face(tb, top, chin):
+    """The face must sit between the headline bar and the subtitles. When it sits low in the broadcast's picture (a
+    phone video shown inside a slide: clip 18, 25 Dec 2026, the subtitles and our logo lay over the woman's mouth for
+    the whole clip), the picture is lifted so the head starts just under the bar, and only if the chin still reaches
+    the subtitles is it shown smaller, down to 0.7. `top` / `chin` are source px. Returns the topbar values to change
+    (nothing when the face is already clear)."""
+    if tb["h"] + (chin - tb["src_y"]) * tb["scale"] <= SUB_CLEAR:
+        return {}
+    src_y = int(max(0, min(480, top - 40)))                      # past the usual 150: the face is low, not the camera
+    scale = float(tb["scale"])
+    if tb["h"] + (chin - src_y) * scale > SUB_CLEAR:
+        scale = max(0.7, min(scale, round((SUB_CLEAR - tb["h"]) / max(1.0, chin - src_y), 3)))
+    return {"src_y": src_y, "scale": scale}
 
 
 # ---------- 7. look ----------
@@ -938,7 +977,7 @@ def main():
         with c.Step("cut plan"):
             plan = c.brain(system, plan_user(pay, m, ph, yt_text, examples), CUT_SCHEMA, check=check_plan(ph, fmt, special_event(m.get("title")), ctx_on,
                                              "rebroadcast" if REBROADCAST.search(m.get("title") or "") else str(m.get("upload_date") or ""),
-                                             heard_all, plan_qa), label="cut plan")
+                                             heard_all, plan_qa, is_testimony(mo)), label="cut plan")
         env = envelope(sec)
         cut_notes = []
         ranges, hold = snap(words, ph, plan, env, sec_len, cut_notes)
@@ -1030,11 +1069,11 @@ def machines(pay, vid, seconds):
     false = never; {"machines": n} = that many; {"proof": ["<video id>", ...]} = prove it on those videos; missing =
     on, one machine per 8 s of clip, 2 to 8."""
     cfg = (c.playbook_file("settings.json", {}) or {}).get("split_render", True)
-    if cfg is False or not os.environ.get("GITHUB_OUTPUT") or pay.get("split") is False:
+    if (cfg is False and not pay.get("proof_only")) or not os.environ.get("GITHUB_OUTPUT") or pay.get("split") is False:
         return 0, False
     cfg = cfg if isinstance(cfg, dict) else {}
     of = int(cfg.get("machines") or min(MACHINES_MAX, max(2, math.ceil(seconds / 8))))
-    return max(2, min(MACHINES_MAX, of)), vid in (cfg.get("proof") or [])
+    return max(2, min(MACHINES_MAX, of)), bool(pay.get("proof_only")) or vid in (cfg.get("proof") or [])
 
 
 def render_whole():
@@ -1055,45 +1094,96 @@ def join_parts():
 
 def proof(out):
     """Is a clip rendered in pieces on several machines the same clip? The whole clip is rendered again here, on
-    one machine, from the very same files, and the two are compared: frame count, length, picture (SSIM and PSNR of
-    every frame, with the worst frame named), loudness, and the sound sample by sample. The joined one stays `out`."""
+    one machine, from the very same files, and the two are compared: frame count, where each stream starts, the
+    picture frame by frame (matched by frame number, also one frame early and late, so a shift shows as a shift),
+    the worst frames (saved from both, for the QC sheet), loudness, and the sound sample by sample.
+    The joined one stays `out`."""
     split, single = os.path.join(WORK, "proof_split.mp4"), os.path.join(WORK, "proof_single.mp4")
     shutil.copy(out, split)
     t0 = time.time()
     render_whole()
-    res = {"whole_render_s": round(time.time() - t0)}
+    tr = np.load(os.path.join(WORK, NAME + ".track.npz"))
+    res = {"whole_render_s": round(time.time() - t0), "frames_planned": int(tr["n"]), "fps": float(tr["fps"])}
     shutil.copy(out, single)
     shutil.copy(split, out)
 
     def facts(f):
-        r = sh(["ffprobe", "-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries",
-                "stream=nb_read_frames,r_frame_rate:format=duration,size", "-of", "json", f])
-        j = json.loads(r.stdout)
+        j = json.loads(sh(["ffprobe", "-v", "error", "-count_frames", "-show_entries",
+                           "stream=codec_type,nb_read_frames,r_frame_rate,start_time,duration:format=duration,size,start_time",
+                           "-of", "json", f]).stdout)
+        v = next(x for x in j["streams"] if x["codec_type"] == "video")
+        au = next((x for x in j["streams"] if x["codec_type"] == "audio"), {})
+        pts = sh(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "frame=pts_time", "-of", "csv=p=0", f]).stdout.split()
+        pts = [float(x.strip(",")) for x in pts if x.strip(",")]
+        steps = sorted({round(y - x, 4) for x, y in zip(pts, pts[1:])})
         loud = re.findall(r"I:\s+(-?[\d.]+) LUFS", sh(["ffmpeg", "-hide_banner", "-nostats", "-i", f, "-af", "ebur128", "-f", "null", "-"]).stderr)
-        return {"frames": int(j["streams"][0]["nb_read_frames"]), "rate": j["streams"][0]["r_frame_rate"],
+        return {"frames": int(v["nb_read_frames"]), "rate": v["r_frame_rate"], "video_starts": v.get("start_time"),
+                "video_s": v.get("duration"), "sound_starts": au.get("start_time"), "sound_s": au.get("duration"),
+                "first_pts": pts[:3], "last_pts": pts[-2:], "frame_steps": steps[:6],
                 "seconds": round(float(j["format"]["duration"]), 3), "mb": round(int(j["format"]["size"]) / 1e6, 2),
                 "lufs": loud[-1] if loud else "?"}
     res["split"], res["whole"] = facts(split), facts(single)
-    log = os.path.join(WORK, "proof_psnr.log")
+
+    def compare(d):
+        """Frame k of the joined clip against frame k + d of the whole render, by frame number."""
+        log = f"proof_psnr_{d + 1}.log"
+        a = f"[0:v]{'trim=start_frame=' + str(-d) + ',' if d < 0 else ''}setpts=N/FRAME_RATE/TB[a]"
+        b = f"[1:v]{'trim=start_frame=' + str(d) + ',' if d > 0 else ''}setpts=N/FRAME_RATE/TB[b]"
+        r = sh(["ffmpeg", "-hide_banner", "-nostats", "-i", split, "-i", single, "-lavfi",
+                f"{a};{b};[a][b]psnr=stats_file={log}:shortest=1", "-f", "null", "-"], cwd=WORK, timeout=1800)
+        mm = re.search(r"PSNR .*average:([\d.inf]+) min:([\d.inf]+)", r.stderr)
+        rows = []
+        try:
+            rows = [(float(re.search(r"psnr_avg:([\d.]+|inf)", l).group(1)), int(re.search(r"n:(\d+)", l).group(1)) - 1)
+                    for l in open(os.path.join(WORK, log))]
+        except Exception:  # noqa: BLE001
+            pass
+        return {"avg": mm.group(1) if mm else None, "min": mm.group(2) if mm else None, "frames": len(rows),
+                "under_35": sum(1 for v, _ in rows if v < 35), "under_30": sum(1 for v, _ in rows if v < 30),
+                "worst": [{"frame": n, "psnr": v} for v, n in sorted(rows)[:6]]}
+    res["picture"] = {f"{d:+d}": compare(d) for d in (-1, 0, 1)}
+    best = max(res["picture"], key=lambda k: float(res["picture"][k]["avg"] or 0) if res["picture"][k]["avg"] != "inf" else 999)
+    res["best_match"] = best
     r = sh(["ffmpeg", "-hide_banner", "-nostats", "-i", split, "-i", single, "-lavfi",
-            f"[0:v][1:v]ssim;[0:v][1:v]psnr=stats_file={os.path.basename(log)}", "-f", "null", "-"], cwd=WORK, timeout=1800)
+            f"[0:v]{'trim=start_frame=' + str(-int(best)) + ',' if int(best) < 0 else ''}setpts=N/FRAME_RATE/TB[a];"
+            f"[1:v]{'trim=start_frame=' + str(int(best)) + ',' if int(best) > 0 else ''}setpts=N/FRAME_RATE/TB[b];[a][b]ssim=shortest=1",
+            "-f", "null", "-"], cwd=WORK, timeout=1800)
     mm = re.search(r"SSIM .*All:([\d.]+)", r.stderr)
     res["ssim"] = float(mm.group(1)) if mm else None
-    mm = re.search(r"PSNR .*average:([\d.inf]+) min:([\d.inf]+)", r.stderr)
-    res["psnr_avg"], res["psnr_min"] = (mm.group(1), mm.group(2)) if mm else (None, None)
-    try:
-        rows = [(float(re.search(r"psnr_avg:([\d.inf]+)", l).group(1)), int(re.search(r"n:(\d+)", l).group(1))) for l in open(log)]
-        res["worst_frames"] = [{"frame": n, "psnr": v} for v, n in sorted(rows)[:3]]
-    except Exception:  # noqa: BLE001
-        pass
+    # the worst frames, from both files, for eyes (they go into the QC sheet)
+    for k, w in enumerate(res["picture"][best]["worst"][:3]):
+        n = w["frame"]
+        for tag, f, nn in (("split", split, n + max(0, -int(best))), ("whole", single, n + max(0, int(best)))):
+            sh(["ffmpeg", "-y", "-v", "error", "-i", f, "-vf", f"select=eq(n\\,{nn}),scale=540:-2", "-frames:v", "1", "-q:v", "3",
+                os.path.join(WORK, f"proof_{k}_{tag}.jpg")])
     pa, pb = (np.frombuffer(sh_bytes(["ffmpeg", "-v", "error", "-i", f, "-ac", "1", "-ar", "48000", "-f", "s16le", "-"]), np.int16).astype(np.float64)
               for f in (split, single))
     n = min(len(pa), len(pb))
     if n:
         d = pa[:n] - pb[:n]
-        res["sound"] = {"samples": [len(pa), len(pb)], "max_diff": int(np.abs(d).max()),
-                        "diff_db": round(float(20 * np.log10(max(1e-9, np.sqrt((d ** 2).mean())) / 32768)), 1)}
+        big = np.nonzero(np.abs(d) > 8)[0]
+        res["sound"] = {"samples": [len(pa), len(pb)], "max_diff": int(np.abs(d).max()), "rms_diff": round(float(np.sqrt((d ** 2).mean())), 3),
+                        "over_8": int(len(big)), "first_over_8_s": round(float(big[0]) / 48000, 3) if len(big) else None}
+    json.dump(res, open(os.path.join(WORK, "proof.json"), "w"), indent=1)
     return res
+
+
+def qc_sheet(out, seconds):
+    """Frames of the finished clip for whoever maintains the bot to look at, without sending the editor anything
+    extra: three full-size stills (the opening, the middle, just before the end card) and pm_clip's contact sheet,
+    passed on as an encrypted hand-over called "sheet" (kept one day). Never stops a clip."""
+    if not os.environ.get("GITHUB_OUTPUT"):
+        return
+    try:
+        rels = []
+        for k, t in enumerate((2.5, seconds / 2, max(0.0, seconds - 5))):
+            rel = f"work/qc_{k}.jpg"
+            sh(["ffmpeg", "-y", "-v", "error", "-ss", f"{t:.2f}", "-i", out, "-frames:v", "1", "-q:v", "3", os.path.join(SERMON, rel)])
+            rels.append(rel)
+        rels += ["work/proof.json"] + [f"work/proof_{k}_{t}.jpg" for k in range(3) for t in ("split", "whole")]
+        parts.pack(SERMON, "sheet", rels + [f"work/{NAME}_sheet.png"])
+    except Exception as e:  # noqa: BLE001
+        c.log(f"no QC sheet ({type(e).__name__})")
 
 
 def after_render(S, out, done):
@@ -1199,6 +1289,7 @@ def deliver(S, out, checks, problems, self_fixed):
     words, fixed, flags, n_fix, n_issue, n_shots, moved, ctx_on, plan_qa = (
         S[k] for k in ("words", "fixed", "flags", "n_fix", "n_issue", "n_shots", "moved", "ctx_on", "plan_qa"))
     spec, cap_qa = manifest["snippets"][0], {}
+    qc_sheet(out, checks.get("seconds") or 0)
     with c.Step("captions"):
         try:
             caps = captions(spec, fixed, pay, m, cap_qa)
@@ -1282,6 +1373,12 @@ def staged():
     if S.get("proof"):
         with c.Step("proof: the whole render on one machine, compared"):
             S["proof_result"] = proof(os.path.join(SERMON, "clips", NAME + ".mp4"))
+        if S["pay"].get("proof_only"):
+            # a maintainer's test (payload "proof_only"): the numbers and frames go into the QC sheet, nothing is sent
+            qc_sheet(os.path.join(SERMON, "clips", NAME + ".mp4"), duration(os.path.join(SERMON, "clips", NAME + ".mp4")))
+            c.report("proof_done", proof=S["proof_result"])
+            c.log("proof done (nothing sent)")
+            return
     after_render(S, os.path.join(SERMON, "clips", NAME + ".mp4"), done)
 
 

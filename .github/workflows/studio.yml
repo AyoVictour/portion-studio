@@ -238,6 +238,16 @@ jobs:
           retention-days: 1
           compression-level: 0
           if-no-files-found: error
+      - name: QC frames for the maintainer (encrypted, one day)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheet
+          path: ${{ runner.temp }}/handover/sheet.bin
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: ignore
+          overwrite: true
       - name: Tell the bot this job failed
         if: failure() || cancelled()
         env: { JOB_STATUS: "${{ job.status }}" }
@@ -249,7 +259,7 @@ jobs:
         if: always() && steps.run.outputs.fix != '1'
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          for id in $(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].id'); do
+          for id in $(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[] | select(.name != "sheet") | .id'); do
             gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" > /dev/null || true
           done
 
@@ -332,6 +342,16 @@ jobs:
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
           YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
         run: python studio/runner/make.py
+      - name: QC frames for the maintainer (encrypted, one day)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheet
+          path: ${{ runner.temp }}/handover/sheet.bin
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: ignore
+          overwrite: true
       - name: Tell the bot this job failed
         if: failure() || cancelled()
         env: { JOB_STATUS: "${{ job.status }}" }
@@ -343,6 +363,6 @@ jobs:
         if: always()
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          for id in $(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].id'); do
+          for id in $(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[] | select(.name != "sheet") | .id'); do
             gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" > /dev/null || true
           done
