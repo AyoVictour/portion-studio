@@ -469,8 +469,7 @@ def snap(words, ph, plan, env, sec_len, notes=None):
     """Range edges from phrases: start in the quiet 0.1-0.45 s before the first word, end in the quiet after the last
     word (never within 0.3 s of it when the pause allows); the last range runs on into the room's response.
     Two ranges that follow each other in the sermon become one (no seam to hear, no words said twice). A start that
-    still lands on sound moves back, word by word inside the same sentence, to the first real pause (25 Dec 2026);
-    if there is none, `notes` gets a line for the editor."""
+    lands on sound gets a line for the editor in `notes`; it moves only when it sits one or two words into a clause."""
     out = []
     rs = []
     for r in plan["ranges"]:
@@ -483,16 +482,20 @@ def snap(words, ph, plan, env, sec_len, notes=None):
     for k, r in enumerate(rs):
         w0, w1 = ph[r["from"]]["w0"], ph[r["to"]]["w1"]
         if on_sound(env, floor, start_in(words, env, w0)):
-            j, found = w0, False
-            while j > 0 and w0 - j < 4 and words[w0]["start"] - words[j - 1]["start"] < 2.0 and not sentence_end(words[j - 1]["text"]):
-                j -= 1
-                if not on_sound(env, floor, start_in(words, env, j)):
-                    found = True
-                    break
-            if found:
-                c.log(f"range {k + 1}: no pause before its first word, start moved {w0 - j} word(s) back to a pause")
-                w0 = j
-            elif notes is not None:
+            # no pause before the first word. Only one repair is safe: a phrase that begins one or two words into a
+            # clause ("Why are | you clapping") goes back to the clause's first word. A phrase that already begins a
+            # clause stays where it is: walking back for a pause pulled "that prohibit them" in front of "why are you
+            # clapping" (clip 19, 25 Dec 2026). The speaker's own words decide, the editor hears the join.
+            if not opener(words[w0]):
+                for back in (1, 2):
+                    i = w0 - back
+                    if i < 0 or sentence_end(words[i]["text"]):
+                        break
+                    if opener(words[i]):
+                        c.log(f"range {k + 1}: started {back} word(s) into a clause, moved back to its first word")
+                        w0 = i
+                        break
+            if notes is not None and on_sound(env, floor, start_in(words, env, w0)):
                 notes.append({"k": k, "t": 0, "text": " ".join(w["text"] for w in words[w0:w0 + 5]),
                               "why": ("the clip opens" if k == 0 else f"part {k + 1} starts") + " while the speaker is still talking "
                                      "(no pause to cut in): listen to that join"})
