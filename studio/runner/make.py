@@ -383,6 +383,8 @@ def check_plan(ph, fmt, ev=None, ctx=False, date=None, heard="", state=None):
             bad.append(f"the clip would be about {total:.0f} s; it must be {lo}-{hi} s")
         if p.get("mono_first") and len(p["ranges"]) > 1 and p["ranges"][0]["from"] <= p["ranges"][1]["from"]:
             bad.append("mono_first is only for a hook taken from LATER in the story (range 1 must come after range 2 in time)")
+        if re.match(r"\s*[A-Z][\w.'’ ]{1,34}:\s", p["headline"]):
+            bad.append("headline: never start with a name and a colon; the name is in the label under it. Start with the line itself")
         joined = " ".join(l.strip() for l in p["hook_lines"])
         if re.sub(r"\s+", " ", joined).strip() != re.sub(r"\s+", " ", p["headline"]).strip():
             bad.append("hook_lines joined with spaces must equal the headline word for word")
@@ -942,7 +944,7 @@ def main():
         if plan.get("mono_first") and len(ranges) > 1:
             mono = [[0, round(ranges[0][1] - ranges[0][0], 2)]]
         n_lines = len(plan["hook_lines"])
-        key = re.sub(r"[^\w'’-]", "", plan.get("hook_key") or "").lower()
+        key = ""                    # no word of the headline is highlighted (the editor, 25 Dec 2026); the field stays for old plans
         # the file's own name: for a live, `a` moves to the first piece's position after the file is named (28 Nov)
         spec = {"name": NAME, "source": "work/sections/" + os.path.basename(sec), "source_offset": round(off, 3),
                 "timestamps": [[ts(x), ts(y)] for x, y in ranges], "headline": plan["headline"], "hook_lines": plan["hook_lines"],
