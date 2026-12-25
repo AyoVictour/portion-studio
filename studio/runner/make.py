@@ -22,7 +22,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import common as c  # noqa: E402
-import yt_upload as yt  # noqa: E402
+import yt_upload  # noqa: E402
 
 CL = os.path.abspath(os.path.join(HERE, "..", "cl"))
 TOOLS = os.path.join(CL, "projects", "portion_media", "tools")
@@ -69,7 +69,10 @@ def hear(sec, vocab):
     """Whisper on a section: its words with times."""
     sys.path.insert(0, os.path.join(CL, "core"))
     import x_formatter as xf
-    xf.transcribe(whisper(), sec, sec[:-4] + ".words.json", vocab, context=True)
+    import contextlib
+    # the transcriber prints the words it heard: never into this public repo's run log (found 25 Dec 2026)
+    with open(os.devnull, "w", encoding="utf-8") as quiet, contextlib.redirect_stdout(quiet):
+        xf.transcribe(whisper(), sec, sec[:-4] + ".words.json", vocab, context=True)
     words = json.load(open(sec[:-4] + ".words.json", encoding="utf-8"))["words"]
     return [w for w in words if w["text"].strip()]
 
@@ -651,6 +654,11 @@ def main():
             a = int(live["sq_from"]) * float(live["seg"])
         else:
             cap = c.captions(vid, WORK)
+            for wait in (20, 40):
+                if cap or not live:
+                    break
+                time.sleep(wait)                                # the fetch came back empty: YouTube may just have refused it
+                cap = c.captions(vid, WORK)
             yt_abs = c.caption_words(cap) if cap else []
             if live and quote and yt_abs:
                 # 25 Dec 2026 (clip 15): a live card made after the live ended was cut from the wrong part of the replay.
@@ -679,10 +687,12 @@ def main():
                 heard = c.quote_score([(w["start"], w["text"]) for w in words], quote)
         if heard < ANCHOR_OK:
             if live or heard < ANCHOR_LOST:
-                where = (f"the replay's captions don't have it either (best match {sc:.0%})" if yt_abs else
-                         "the replay has no captions yet to find it by (YouTube adds them a few hours after a live ends: try again then)")
-                raise c.Final(f"the picked line isn't in the section taken from the video (heard {heard:.0%} of it at {c.hms(hook_at + moved)}), and {where}. "
-                              f"Line: \"{quote[:120]}\"")
+                said = f"the picked line isn't in the section taken from the video (heard {heard:.0%} of it at {c.hms(hook_at + moved)})"
+                if not yt_abs:
+                    # not final: another machine may get the captions (25 Dec 2026: one try had them, the next didn't)
+                    raise RuntimeError(f"{said}, and I couldn't get the video's captions to find it by (none yet, or YouTube "
+                                       f"refused them just now). Line: \"{quote[:120]}\"")
+                raise c.Final(f"{said}, and the replay's captions don't have it either (best match {sc:.0%}). Line: \"{quote[:120]}\"")
             pre_flags.append({"t": 0, "text": quote[:80], "why": f"the picked line was only partly heard in this section ({heard:.0%}): check it's the right moment"})
     if len(words) < 30:
         raise RuntimeError(f"Whisper heard only {len(words)} words in the section (music, silence or the wrong audio track?)")
@@ -807,10 +817,10 @@ def main():
     # YouTube: the finished Short goes up as PRIVATE while the file is here; the editor's ✅ makes it public (the bot),
     # his 🗑 or a newer version deletes it. A refused upload never stops the clip: he posts that one by hand.
     yt_id = None
-    if yt.on() and fmt == "short" and pay.get("youtube", True):
+    if yt_upload.on() and fmt == "short" and pay.get("youtube", True):
         with c.Step("youtube (private)"):
             try:
-                yt_id = yt.upload(out, caps["youtube_title"], caps["youtube"])
+                yt_id = yt_upload.upload(out, caps["youtube_title"], caps["youtube"])
             except Exception as e:  # noqa: BLE001
                 checks["youtube_error"] = f"{type(e).__name__}: {str(e)[:300]}"
     send = out
