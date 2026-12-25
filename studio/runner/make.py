@@ -247,7 +247,89 @@ def text_width(text, font, size):
 special_event, event_line = c.special_event, c.event_line
 
 
+# ---------- copy QA: every line a viewer reads (headline, context, end card, title, captions) ----------
+# Taken over from the checks the editor's other brands already run on their copy (25 Dec 2026): filler words, slogan
+# shapes, talk about our own process; and two truth checks: words put in quote marks and numbers must be in the clip.
+
+FILLER = ["delve", "testament to", "vibrant", "tapestry", "landscape", "game-changer", "game changer", "seamless", "leverage",
+          "robust", "embark", "dive in", "deep dive", "crucial", "pivotal", "navigate", "unlock", "elevate", "in today's world",
+          "let that sink in", "here's the thing", "it's worth noting", "look no further", "next level", "whether you're"]
+QUOTED = re.compile(r"[\"\u201c]([^\"\u201c\u201d]{3,400})[\"\u201d]")
+SLOGAN = re.compile(r"\b(isn't|is not|wasn't|was not|aren't)\b[^.?!\n]{1,45}[.?!]\s+(It's|It is|It was|This is|They're)\b")
+PROCESS = re.compile(r"\b(we (picked|chose|selected|checked|clipped|edited|found)|our (team|editors?|system)|"
+                     r"this clip (was|is) (taken|cut|selected|picked))\b", re.I)
+UNITS = {w: i for i, w in enumerate("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen "
+                                    "fifteen sixteen seventeen eighteen nineteen".split())}
+TENS = {w: 10 * (i + 2) for i, w in enumerate("twenty thirty forty fifty sixty seventy eighty ninety".split())}
+
+
+def copy_shape(text):
+    """Problems of form in one piece of our copy (the speaker's own words inside quote marks are left alone)."""
+    bad = []
+    ours = QUOTED.sub(" ", text)
+    if "\u2014" in text or "\u2013" in text:
+        bad.append("no long dash: use a full stop, a comma or a colon")
+    hits = [w for w in FILLER if re.search(r"\b" + re.escape(w) + r"\b", ours.lower())]
+    if hits:
+        bad.append(f"filler words nobody says to a friend: {', '.join(hits)}; use the plain word")
+    if SLOGAN.search(ours):
+        bad.append("no slogan shape (\"X isn't A. It's B.\"): say it as one flowing sentence")
+    if PROCESS.search(ours):
+        bad.append("never talk about how the clip was picked or made: write only about the moment")
+    sents = [x for x in re.split(r"(?<=[.!?])\s+", re.sub(r"#\w+", "", ours)) if x.strip()]
+    run = 0
+    for x in sents:
+        run = run + 1 if len(x.split()) <= 3 and not x.strip().endswith("?") else 0
+        if run >= 3:
+            bad.append("no stop-start fragments (\"Two months. Zero sales. One text.\"): join them into a sentence")
+            break
+    return bad
+
+
+def heard_numbers(heard):
+    """Every number the clip, its title or its date gives: digits as written, and number words up to 99 ("twenty four")."""
+    out = set(re.findall(r"\d+", heard.replace(",", "")))
+    toks = c.norm(heard.replace("-", " "))
+    for i, w in enumerate(toks):
+        if w in UNITS:
+            out.add(str(UNITS[w]))
+        if w in TENS:
+            out.add(str(TENS[w]))
+            if i + 1 < len(toks) and toks[i + 1] in UNITS and UNITS[toks[i + 1]] < 10:
+                out.add(str(TENS[w] + UNITS[toks[i + 1]]))
+    return out
+
+
+def copy_truth(text, heard):
+    """Never misquote, never a number the clip doesn't give: words in quote marks must be heard in the clip (4+ words),
+    and every number must be in the clip, its title or its date."""
+    bad = []
+    timed = [(0, w) for w in heard.split()]
+    for q in QUOTED.findall(text):
+        if len(q.split()) >= 4 and c.quote_score(timed, q) < 0.8:
+            bad.append(f"the words in quote marks are not what the clip says: \"{q[:70]}\"; quote it exactly or drop the quote marks")
+    have = heard_numbers(heard)
+    plain = re.sub(r"#\w+|\b\d?\s?[A-Z][a-z]+ \d+:\d+(-\d+)?", " ", text)          # hashtags and Bible references aside
+    missing = [n for n in re.findall(r"\d+", plain.replace(",", "")) if n not in have]
+    if missing:
+        bad.append(f"the number {', '.join(sorted(set(missing)))} is not in the clip, its title or its date: leave it out or say it without the number")
+    return bad
+
+
+def copy_qa(fields, heard, state):
+    """All copy problems for {field: text}. The truth checks send an answer back once; if the second answer still
+    fails them they are kept in state["soft"] for the editor's eyes instead of throwing the copy away."""
+    state["n"] = state.get("n", 0) + 1
+    bad = [f"{k}: {b}" for k, t in fields.items() if t for b in copy_shape(t)]
+    soft = [f"{k}: {b}" for k, t in fields.items() if t for b in copy_truth(t, heard)]
+    state["soft"] = soft
+    return bad + (soft if state["n"] == 1 else [])
+
+
 MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"]
+
+
+REBROADCAST = re.compile(r"re-?broadcast|replay|throwback|classic|from the archive", re.I)
 
 
 def context_on(vid):
@@ -278,9 +360,15 @@ def context_check(p, date=None):
     return bad
 
 
-def check_plan(ph, fmt, ev=None, ctx=False, date=None):
+def check_plan(ph, fmt, ev=None, ctx=False, date=None, heard="", state=None):
+    state = {} if state is None else state
+
     def check(p):
         bad = context_check(p, date) if ctx else []
+        if date == "rebroadcast" and ctx and re.search(r"\b(19|20)\d\d\b|\b(" + "|".join(MONTHS) + r")\b", (p.get("context") or "").lower()):
+            bad.append("context: this is a re-broadcast, so its date is not known: no year or month")
+        bad += copy_qa({"headline": p["headline"], "end_line": p["end_line"], **({"context": p.get("context") or ""} if ctx else {})},
+                       heard, state)
         if ev and ev["name"].lower() not in p["label"].lower() and "testimony" not in p["label"].lower():
             bad.append(f"label: at this special service it must start with the event: \"{ev['name']} · <preacher>\"")
         n = len(ph)
@@ -317,6 +405,8 @@ def plan_user(pay, m, ph, yt_text, examples):
     mo = pay["moment"]
     d8 = str(m.get("upload_date") or "")
     when = [f"Date of the video: {int(d8[6:8])} {MONTHS[int(d8[4:6]) - 1].title()} {d8[:4]}"] if len(d8) == 8 and d8.isdigit() else []
+    if REBROADCAST.search(m.get("title") or ""):
+        when = ["This is a re-broadcast of an older service: the day it was first held is not known, so state no date."]
     lines = [f"Sermon: {m.get('title')}", f"Channel: {m.get('channel')}", *when, *event_line(special_event(m.get("title"))),
              f"Preacher (as shown on screen): {(pay.get('preacher') or {}).get('label') or 'check the transcript and the channel'}",
              f"Format: {mo.get('format', 'short')}",
@@ -658,7 +748,10 @@ def event_check(a, ev):
     return bad
 
 
-def captions(spec, words, pay, m):
+CAP_TEXTS = ["youtube_title", "youtube", "instagram", "tiktok", "facebook", "x"]
+
+
+def captions(spec, words, pay, m, state=None):
     pre = pay.get("preacher") or {}
     ev = special_event(m.get("title"))
     name = spec["label"].split("·")[-1].strip()
@@ -669,7 +762,9 @@ def captions(spec, words, pay, m):
                       f"The editor's note on the moment: {mo.get('why') or ''}",
                       f"Verified handles (use only these, each only on its own platform): {json.dumps(pre.get('handles') or {}, ensure_ascii=False)}",
                       f"What the clip says (subtitles): {' '.join(w['text'] for w in words)}", ""])
-    return c.brain(c.scrub(c.prompt("captions")), user, CAP_SCHEMA, label="captions", check=lambda a: caption_check(a, name, ev))
+    heard = " ".join([w["text"] for w in words] + [m.get("title") or "", spec["label"], str(m.get("upload_date") or "")[:4]])
+    return c.brain(c.scrub(c.prompt("captions")), user, CAP_SCHEMA, label="captions",
+                   check=lambda a: caption_check(a, name, ev) + copy_qa({k: a[k] for k in CAP_TEXTS}, heard, state if state is not None else {}))
 
 
 BAIT = re.compile(r"\b(type|comment|drop)\b[^.\n]{0,25}\bamen\b|\b(share|tag|repost)\b[^.\n]{0,12}\b(this|if|with|someone|a friend)\b"
@@ -828,9 +923,15 @@ def main():
     if pay.get("rules"):
         system += "\n\nRules learned from the editor's reviews (follow them):\n- " + "\n- ".join(pay["rules"])
     ctx_on = context_on(vid) and fmt != "long"
+    d8 = str(m.get("upload_date") or "")
+    # what a line of ours may quote or count from: the section's words, the title, the video's date
+    heard_all = " ".join([w["text"] for w in words] + [m.get("title") or "", d8[:4], str(int(d8[6:8])) if len(d8) == 8 and d8.isdigit() else ""])
+    plan_qa, cap_qa = {}, {}
     try:
         with c.Step("cut plan"):
-            plan = c.brain(system, plan_user(pay, m, ph, yt_text, examples), CUT_SCHEMA, check=check_plan(ph, fmt, special_event(m.get("title")), ctx_on, str(m.get("upload_date") or "")), label="cut plan")
+            plan = c.brain(system, plan_user(pay, m, ph, yt_text, examples), CUT_SCHEMA, check=check_plan(ph, fmt, special_event(m.get("title")), ctx_on,
+                                             "rebroadcast" if REBROADCAST.search(m.get("title") or "") else str(m.get("upload_date") or ""),
+                                             heard_all, plan_qa), label="cut plan")
         env = envelope(sec)
         cut_notes = []
         ranges, hold = snap(words, ph, plan, env, sec_len, cut_notes)
@@ -945,10 +1046,12 @@ def main():
     checks["self_fixed"] = self_fixed
     with c.Step("captions"):
         try:
-            caps = captions(spec, fixed, pay, m)
+            caps = captions(spec, fixed, pay, m, cap_qa)
         except Exception as e:  # noqa: BLE001
             caps = template_captions(spec, pay, m)
             caps["_note"] = f"template captions ({type(e).__name__})"
+    # a quote or a number the second answer still got wrong is not thrown away: the editor sees it with the clip
+    flags += [{"t": 0, "text": "", "why": "check this wording, " + x} for x in (plan_qa.get("soft") or []) + (cap_qa.get("soft") or [])][:4]
     # YouTube: the finished Short goes up as PRIVATE while the file is here; the editor's ✅ makes it public (the bot),
     # his 🗑 or a newer version deletes it. A refused upload never stops the clip: he posts that one by hand.
     yt_id = None
