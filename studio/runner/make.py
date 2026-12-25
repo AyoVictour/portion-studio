@@ -474,16 +474,51 @@ def captions(spec, words, pay, m):
     pre = pay.get("preacher") or {}
     ev = special_event(m.get("title"))
     name = spec["label"].split("·")[-1].strip()
-    user = "\n".join([f"Headline on screen: {spec['headline']}", f"Preacher: {name}", f"Church: {pre.get('church', '')}",
+    mo = pay.get("moment") or {}
+    user = "\n".join([f"Headline on screen: {spec['headline']}", f"Label on screen: {spec['label']}",
+                      f"Preacher (the channel's; the label says who speaks): {name}", f"Church: {pre.get('church', '')}",
                       f"Stream or sermon title: {m.get('title') or ''}", *event_line(ev),
+                      f"The editor's note on the moment: {mo.get('why') or ''}",
                       f"Verified handles (use only these, each only on its own platform): {json.dumps(pre.get('handles') or {}, ensure_ascii=False)}",
                       f"What the clip says (subtitles): {' '.join(w['text'] for w in words)}", ""])
-    return c.brain(c.scrub(c.prompt("captions")), user, CAP_SCHEMA, label="captions",
-                   check=lambda a: ([] if len(a["youtube_title"]) <= 100 else ["youtube_title over 100 characters"])
-                   + ([] if a["instagram"].count("#") <= 5 else ["instagram: at most 5 hashtags"])
-                   + ([] if a["tiktok"].count("#") <= 5 else ["tiktok: at most 5 hashtags"])
-                   + ([] if a["youtube"].count("#") <= 3 else ["youtube: at most 3 hashtags"])
-                   + event_check(a, ev))
+    return c.brain(c.scrub(c.prompt("captions")), user, CAP_SCHEMA, label="captions", check=lambda a: caption_check(a, name, ev))
+
+
+BAIT = re.compile(r"\b(type|comment|drop)\b[^.\n]{0,25}\bamen\b|\b(share|tag|repost)\b[^.\n]{0,12}\b(this|if|with|someone|a friend)\b"
+                  r"|\blike (and|if you)\b|follow for part|\bclaim it\b|link in bio", re.I)
+LINK = re.compile(r"https?://|www\.|\b[a-z0-9-]+\.(com|org|net|tv|ng)\b", re.I)
+
+
+def caption_check(a, name, ev):
+    """The platforms' own limits (read 25 Dec 2026) and the house rules a caption must pass."""
+    bad = [] if len(a["youtube_title"]) <= 100 else ["youtube_title over 100 characters"]
+    surname = re.sub(r"[^A-Za-z]", "", (name or "").split()[-1]) if (name or "").split() else ""
+    if len(surname) > 2 and surname.lower() not in a["youtube_title"].lower():
+        bad.append(f"youtube_title: write the preacher's name in words ({name}); for a testimony, as its host or programme")
+    if "#" in a["youtube_title"]:
+        bad.append("youtube_title: no hashtags")
+    for k, most in [("instagram", 5), ("tiktok", 5), ("youtube", 3)]:
+        if a[k].count("#") > most:
+            bad.append(f"{k}: at most {most} hashtags")
+    if len(a["x"]) > 280:
+        bad.append(f"x: {len(a['x'])} characters, the limit is 280 (aim for 270)")
+    if a["facebook"].count("#") > len((ev or {}).get("tags") or []):
+        bad.append("facebook: no hashtags except the special service's")
+    for k in ["facebook", "x"]:
+        if LINK.search(a[k]):
+            bad.append(f"{k}: no links or web addresses")
+    for k in ["youtube", "instagram", "tiktok", "facebook", "x"]:
+        hit = BAIT.search(a[k])
+        if hit:
+            bad.append(f"{k}: no ask to like, comment, share, tag or type Amen ('{hit.group(0)}')")
+        if re.search(r"sermon on\b", a[k], re.I):
+            bad.append(f"{k}: say what the moment is, never 'sermon on <topic>'")
+        if "—" in a[k]:
+            bad.append(f"{k}: no long dash")
+    firsts = [a[k].strip().split("\n")[0].strip().lower() for k in ["youtube", "instagram", "tiktok", "facebook"]]
+    if len(set(firsts)) < 4:
+        bad.append("each platform's caption needs its own first sentence: two of them start with the same line")
+    return bad + event_check(a, ev)
 
 
 def template_captions(spec, pay, m=None):

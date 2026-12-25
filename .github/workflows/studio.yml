@@ -55,7 +55,7 @@ jobs:
         with:
           node-version: "24"
 
-      # ffmpeg kept in this repo's Actions cache; BtbN builds looked up by name (Victor 16 Dec 2026: the fixed
+      # ffmpeg kept in this repo's Actions cache; BtbN builds looked up by name (the editor 16 Dec 2026: the fixed
       # n9.0 link died and every run fell back to a slow apt install). Cache miss = the old path.
       - name: Restore ffmpeg
         id: ffc
