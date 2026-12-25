@@ -105,8 +105,12 @@ def check_plan(ph, window):
                 bad.append(f"chapter '{ch['title']}' at P{ch['at']} must be on a kept phrase of the body")
         if (body >= 480 and len(ats) < 3) or len(ats) > 8:
             bad.append("3-8 chapters (2 only for a body under 8 minutes)")
-        if len(p["title"]) > 95 or "|" not in p["title"]:
-            bad.append("title: at most 90 characters, with ' | ' and the preacher's name")
+        # the preacher's name in words, anywhere in the title (a story title may start with it; a teaching title ends "| <name>")
+        surname = re.sub(r"[^A-Za-z]", "", (p["label"].split() or [""])[-1])
+        if len(p["title"]) > 95 or (len(surname) > 2 and surname.lower() not in p["title"].lower()):
+            bad.append(f"title: at most 90 characters, with the preacher's name written out ({p['label']})")
+        if "#" in p["title"]:
+            bad.append("title: no hashtags")
         if len(p["cold_open_label"]) > 42:
             bad.append("cold_open_label: at most 40 characters")
         if len(p["label_small"]) > 42 or len(p["label"]) > 40:

@@ -22,6 +22,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import common as c  # noqa: E402
+import yt_upload as yt  # noqa: E402
 
 CL = os.path.abspath(os.path.join(HERE, "..", "cl"))
 TOOLS = os.path.join(CL, "projects", "portion_media", "tools")
@@ -57,6 +58,20 @@ def whisper():
         from faster_whisper import WhisperModel
         WMODEL = WhisperModel(xf.local_model("large-v3-turbo"), device="cpu", compute_type="int8", cpu_threads=os.cpu_count() or 4)
     return WMODEL
+
+
+ANCHOR_OK = 0.6        # the picked line must be heard at least this well in the section (0-1)
+ANCHOR_FOUND = 0.75    # ...or found this well in the video's captions, to move the section to it
+ANCHOR_LOST = 0.4      # under this a sermon card's line is simply not there (between: made, with a flag)
+
+
+def hear(sec, vocab):
+    """Whisper on a section: its words with times."""
+    sys.path.insert(0, os.path.join(CL, "core"))
+    import x_formatter as xf
+    xf.transcribe(whisper(), sec, sec[:-4] + ".words.json", vocab, context=True)
+    words = json.load(open(sec[:-4] + ".words.json", encoding="utf-8"))["words"]
+    return [w for w in words if w["text"].strip()]
 
 
 # ---------- 1. the section ----------
@@ -420,8 +435,10 @@ def frame_and_fit(spec):
 # ---------- 7. look ----------
 
 LOOK_SCHEMA = {"type": "object", "required": ["ok", "problems"], "properties": {"ok": {"type": "boolean"},
-               "problems": {"type": "array", "items": {"type": "object", "required": ["t", "what"],
-                            "properties": {"t": {"type": "number"}, "what": {"type": "string"}}}}}}
+               "problems": {"type": "array", "items": {"type": "object", "required": ["t", "to", "kind", "what"],
+                            "properties": {"t": {"type": "number"}, "to": {"type": "number"}, "what": {"type": "string"},
+                                           "kind": {"type": "string", "enum": ["face", "wrong_person", "text_on_face", "lower_third",
+                                                                               "logo", "flash", "headline", "other"]}}}}}}
 
 
 def look(out, every=3.0):
@@ -441,13 +458,56 @@ def look(out, every=3.0):
             "time in yellow). Use the Read tool on both. Check: the preacher's face is in frame and not cut off; no text "
             "(headline bar, subtitles, logo) covers a face; the headline on the bar is readable at frame 0; no frame shows the "
             "wrong person framed on their own while the preacher speaks, a black or white flash, or another channel's logo. "
-            "Report only real problems, with the time.")
+            "Report only real problems: `t` the second it starts, `to` the second it ends (the last frame that shows it), "
+            "`kind` as the system prompt lists them.")
     os.environ["BRAIN_CWD"] = WORK
     try:
         ans = c.claude(c.scrub(c.prompt("look")), user, LOOK_SCHEMA, tools="Read", max_turns=6, label="look")
     finally:
         os.environ.pop("BRAIN_CWD", None)
     return [] if ans.get("ok") else ans.get("problems", [])
+
+
+FIT_MAX_S = 30.0       # a shot longer than this is never switched to "shown whole" by the bot (it would change the whole clip)
+
+
+def auto_fix(spec, problems, seconds):
+    """Changes to the render spec for the picture problems the bot can fix itself. Returns [{"done": words for the
+    editor, "for": [the problems it answers]}] and edits `spec` in place; an empty list means nothing to re-render.
+    - the preacher's face cut off / out of frame, or the wrong person framed: that shot is shown whole (the wide
+      picture as a band), so nobody is cropped out;
+    - the broadcast's own lower-third text (offering account details, lyric lines): a soft band covers it for those seconds;
+    - text over a face: the picture is shown a little smaller so the face clears the text.
+    Everything else (another channel's logo, a flash, the headline) stays a flag for the editor."""
+    out = []
+    try:
+        tr = np.load(os.path.join(WORK, NAME + ".track.npz"))
+        fps, shots = float(tr["fps"]), [(int(x), int(y)) for x, y in tr["shots"]]
+    except Exception:  # noqa: BLE001
+        fps, shots = 0.0, []
+    body = max(1.0, seconds - 2.5)                                   # the end card is not the sermon's picture
+    fit = set(spec.get("framing", {}).get("fit_shots") or [])
+    for p in problems:
+        kind = (p.get("kind") or "other").lower()
+        t0 = max(0.0, float(p.get("t") or 0))
+        t1 = min(body, max(t0, float(p.get("to") or t0)))
+        if t0 >= body:
+            continue
+        if kind in ("face", "wrong_person") and fps:
+            hit = [k for k, (x, y) in enumerate(shots) if x / fps <= t1 and y / fps > t0
+                   and k not in fit and (y - x) / fps <= FIT_MAX_S]
+            if hit:
+                fit.update(hit)
+                out.append({"done": f"{c.hms(t0)}: {p['what'][:90]} → that shot is now shown whole", "for": [p]})
+        elif kind == "lower_third":
+            spec.setdefault("masks", []).append({"start": round(max(0.0, t0 - 1.5), 2), "end": round(min(body, t1 + 1.5), 2)})
+            out.append({"done": f"{c.hms(t0)}: {p['what'][:90]} → covered with a soft band", "for": [p]})
+        elif kind == "text_on_face" and float(spec["topbar"].get("scale", 1.0)) > 0.85:
+            spec["topbar"]["scale"] = 0.85
+            out.append({"done": f"{c.hms(t0)}: {p['what'][:90]} → the picture is shown a little smaller", "for": [p]})
+    if fit:
+        spec.setdefault("framing", {})["fit_shots"] = sorted(fit)
+    return out
 
 
 # ---------- 8. captions ----------
@@ -457,12 +517,15 @@ CAP_SCHEMA = {"type": "object", "required": ["youtube_title", "youtube", "instag
 
 
 def event_check(a, ev):
-    """At a special service: the event's name in every caption and the title, its hashtags on IG/TikTok/YouTube."""
+    """At a special service: the event's name in every caption, its hashtags on IG/TikTok/YouTube; never in the
+    YouTube title (the editor, 25 Dec 2026: Shorts titles naming an event won 0.41x as often; the title is who + what)."""
     if not ev:
         return [] if a["x"].count("#") == 0 else ["x: no hashtags"]
     core = re.sub(r"\s*\b20\d\d\b", "", ev["name"]).strip().lower()     # the name without its year
-    bad = [f"{k}: name the special service ({ev['name']}) naturally" for k in ["youtube_title", "youtube", "instagram", "tiktok", "facebook", "x"]
+    bad = [f"{k}: name the special service ({ev['name']}) naturally" for k in ["youtube", "instagram", "tiktok", "facebook", "x"]
            if core not in a[k].lower()]
+    if core in a["youtube_title"].lower():
+        bad.append(f"youtube_title: leave the special service ({ev['name']}) out of the title; it stays in the description and the other captions")
     for tag in ev.get("tags") or []:
         bad += [f"{k}: add the hashtag {tag}" for k in ["instagram", "tiktok", "youtube"] if tag.lower() not in a[k].lower()]
     if a["x"].count("#") > len(ev.get("tags") or []):
@@ -535,7 +598,7 @@ def template_captions(spec, pay, m=None):
     five = " ".join(([tag] + etags + ["#Sermon", "#Faith", "#Jesus", "#Christian"])[:5])
     three = " ".join(([tag] + etags + ["#Sermon", "#Faith"])[:3])
     base = f"{spec['headline']}\n\n{name} at {ev['name']}." if ev else spec["headline"]
-    return {"youtube_title": (f"{spec['headline']} | {name}" + (f" | {ev['name']}" if ev else ""))[:100],
+    return {"youtube_title": f"{spec['headline']} | {name}"[:100],
             "youtube": f"{base}\n\n{credit}{(' ' + h['YouTube']) if h.get('YouTube') else ''}\n\nSubscribe to Portion Media for a daily portion of the Word.\n\n{three}",
             "instagram": f"{base}\n\n{credit}{(' ' + h['IG']) if h.get('IG') else ''}\n\nFollow Portion Media for a daily portion of the Word.\n\n{five}",
             "tiktok": f"{base}\n\n{credit}{(' ' + h['TikTok']) if h.get('TikTok') else ''}\n\nFollow Portion Media for a daily portion of the Word.\n\n{five}",
@@ -569,25 +632,62 @@ def main():
     sec = os.path.join(WORK, "sections", f"sec_{int(a)}.mp4")
     live = pay.get("live")
     timing_whisper = False
+    cap, yt_abs, moved, pre_flags = None, [], 0.0, []
+    quote = (mo.get("hook_quote") or "").strip()
+    hook_at = float(mo.get("hook_s") or mo["start_s"])
+
+    def move_to(shift):
+        """The moment sits `shift` s from where its card says (a live card's times are the live stream's clock; the
+        replay's clock can differ): the section is taken from its real place."""
+        na = max(0.0, float(mo["start_s"]) + shift - PAD)
+        nb = float(mo["end_s"]) + shift + PAD
+        if m.get("duration"):
+            nb = min(nb, float(m["duration"]))
+        return na, nb, os.path.join(WORK, "sections", f"sec_{int(na)}.mp4")
+
     with c.Step("section"):
         if live and section_live(vid, live, sec):
             timing_whisper = True
             a = int(live["sq_from"]) * float(live["seg"])
         else:
+            cap = c.captions(vid, WORK)
+            yt_abs = c.caption_words(cap) if cap else []
+            if live and quote and yt_abs:
+                # 25 Dec 2026 (clip 15): a live card made after the live ended was cut from the wrong part of the replay.
+                # The picked line is looked up in the replay's captions first, and the section follows it.
+                sc, at = c.find_quote(yt_abs, quote, near=hook_at)
+                if sc >= ANCHOR_FOUND and abs(at - hook_at) > 8:
+                    moved = at - hook_at
+                    a, b, sec = move_to(moved)
+                    c.log(f"re-anchored on the replay ({moved:+.0f} s)")
             section_vod(vid, a, b, sec)
-    sec_len = duration(sec)
-    cap = None if timing_whisper else c.captions(vid, WORK)
     with c.Step("whisper"):
-        sys.path.insert(0, os.path.join(CL, "core"))
-        import x_formatter as xf
         vocab = ", ".join(filter(None, [(pay.get("preacher") or {}).get("label"), m.get("channel")] + (pay.get("names") or [])))[:600]
-        xf.transcribe(whisper(), sec, sec[:-4] + ".words.json", vocab, context=True)
-    words = json.load(open(sec[:-4] + ".words.json", encoding="utf-8"))["words"]
-    words = [w for w in words if w["text"].strip()]
+        words = hear(sec, vocab)
+    if len(words) < 30 and not moved:
+        raise RuntimeError(f"Whisper heard only {len(words)} words in the section (music, silence or the wrong audio track?)")
+    # Is the picked line really in this section? (cheap, and it stops a clip of the wrong part before any rendering)
+    heard = c.quote_score([(w["start"], w["text"]) for w in words], quote) if quote else 1.0
+    if heard < ANCHOR_OK and not timing_whisper:
+        sc, at = c.find_quote(yt_abs, quote, near=hook_at + moved) if yt_abs else (0.0, 0.0)
+        if sc >= ANCHOR_FOUND and abs(at - (hook_at + moved)) > 20:
+            with c.Step("re-anchor"):
+                moved = at - hook_at
+                a, b, sec = move_to(moved)
+                section_vod(vid, a, b, sec)
+                words = hear(sec, vocab)
+                heard = c.quote_score([(w["start"], w["text"]) for w in words], quote)
+        if heard < ANCHOR_OK:
+            if live or heard < ANCHOR_LOST:
+                where = (f"the replay's captions don't have it either (best match {sc:.0%})" if yt_abs else
+                         "the replay has no captions yet to find it by (YouTube adds them a few hours after a live ends: try again then)")
+                raise c.Final(f"the picked line isn't in the section taken from the video (heard {heard:.0%} of it at {c.hms(hook_at + moved)}), and {where}. "
+                              f"Line: \"{quote[:120]}\"")
+            pre_flags.append({"t": 0, "text": quote[:80], "why": f"the picked line was only partly heard in this section ({heard:.0%}): check it's the right moment"})
     if len(words) < 30:
         raise RuntimeError(f"Whisper heard only {len(words)} words in the section (music, silence or the wrong audio track?)")
+    sec_len = duration(sec)
     ph = phrases(words)
-    yt_abs = c.caption_words(cap) if cap else []
     off = clock_offset(words, yt_abs, a) if yt_abs else a     # section time = YouTube time - off (the download starts on a keyframe)
     yt = [(t - off, w) for t, w in yt_abs]
     yt_text = c.transcript([(t, w) for t, w in yt if 0 <= t <= sec_len], every=10) if yt else ""
@@ -633,6 +733,7 @@ def main():
             clip_t += y - x
         with c.Step("proofread"):
             fixed, flags, n_fix, n_issue = proofread(cw["words"], yt_clip, pay.get("names") or [], plan["label"])
+            flags = pre_flags + flags
         json.dump({"clip": NAME + "_cut.mp4", "proofread": True, "source": cw.get("source"), "words": fixed},
                   open(os.path.join(WORK, NAME + ".final.json"), "w", encoding="utf-8"), indent=1, ensure_ascii=False)
         with c.Step("frame"):
@@ -662,19 +763,56 @@ def main():
         c.limit_wait(e)
     # The clip is made. From here a refused or failed writing step never throws it away (28 Nov: a limit at the
     # picture check lost a finished render): the picture check is skipped with a note, captions fall back to the template.
-    problems = []
+    problems, self_fixed = [], []
     with c.Step("look"):
         try:
             problems = look(out)
         except Exception as e:  # noqa: BLE001
             why = "the writing helper was at its limit" if isinstance(e, c.PlanLimit) else type(e).__name__
             problems = [{"t": 0, "what": f"the picture check didn't run ({why}): look at the framing yourself"}]
+    # Picture problems the bot can fix itself are fixed and the clip rendered again, once (25 Dec 2026): the editor
+    # gets the fixed clip with a line on what was done; anything it can't fix stays a flag.
+    changes = auto_fix(spec, problems, checks["seconds"]) if problems and pay.get("auto_fix", True) else []
+    if changes:
+        keep = os.path.join(WORK, "clip_before_fix.mp4")
+        try:
+            with c.Step("fix + render again"):
+                shutil.copy(out, keep)
+                json.dump(manifest, open(os.path.join(SERMON, "snippets.json"), "w", encoding="utf-8"), indent=1, ensure_ascii=False)
+                os.utime(os.path.join(WORK, NAME + ".track.npz"))
+                r = sh([sys.executable, PM, "render", SERMON, NAME], cwd=CL, timeout=3600, env=dict(os.environ, DO_NOT_TRACK="1"))
+                if r.returncode != 0 or not os.path.exists(out) or duration(out) < checks["seconds"] - 2:
+                    raise RuntimeError("the fixed render failed: " + (r.stdout + r.stderr)[-300:])
+                checks["mb"] = round(os.path.getsize(out) / 1e6, 1)
+            before = problems
+            self_fixed = [ch["done"] for ch in changes]
+            with c.Step("look again"):
+                try:
+                    problems = look(out)
+                except Exception:  # noqa: BLE001
+                    problems = [p for p in before if not any(p is x for ch in changes for x in ch["for"])]
+        except Exception as e:  # noqa: BLE001
+            c.log("the fix didn't render: keeping the first version")
+            if os.path.exists(keep):
+                shutil.copy(keep, out)
+            self_fixed = []
+            checks["fix_failed"] = f"{type(e).__name__}: {str(e)[:200]}"
+    checks["self_fixed"] = self_fixed
     with c.Step("captions"):
         try:
             caps = captions(spec, fixed, pay, m)
         except Exception as e:  # noqa: BLE001
             caps = template_captions(spec, pay, m)
             caps["_note"] = f"template captions ({type(e).__name__})"
+    # YouTube: the finished Short goes up as PRIVATE while the file is here; the editor's ✅ makes it public (the bot),
+    # his 🗑 or a newer version deletes it. A refused upload never stops the clip: he posts that one by hand.
+    yt_id = None
+    if yt.on() and fmt == "short" and pay.get("youtube", True):
+        with c.Step("youtube (private)"):
+            try:
+                yt_id = yt.upload(out, caps["youtube_title"], caps["youtube"])
+            except Exception as e:  # noqa: BLE001
+                checks["youtube_error"] = f"{type(e).__name__}: {str(e)[:300]}"
     send = out
     if os.path.getsize(out) > 49.5e6:                     # Telegram's bot upload limit: a phone copy that fits
         send = os.path.join(WORK, "clip_tg.mp4")
@@ -684,8 +822,11 @@ def main():
     mins = sum(s["s"] for s in c.STEPS) / 60
     flag_lines = [f"🎧 {f['t']:.0f}s: {c.esc(f['why'])}" + (f" (<i>{c.esc(f['text'])}</i>)" if f.get("text") else "") for f in flags[:6]]
     flag_lines += [f"👀 {p['t']:.0f}s: {c.esc(p['what'])}" for p in problems[:4]]
+    fixed_lines = [f"🔧 {c.esc(x)}" for x in self_fixed[:4]]
     cap_text = (f"🎬 <b>{c.esc(plan['headline'])}</b>\n{c.esc(plan['label'])} · {checks['seconds']:.0f} s\n\n"
+                + ("<b>Fixed by me after my own picture check:</b>\n" + "\n".join(fixed_lines) + "\n\n" if fixed_lines else "")
                 + ("<b>Check these:</b>\n" + "\n".join(flag_lines) + "\n\n" if flag_lines else "")
+                + ("▶️ It's on YouTube as <b>private</b>. ✅ makes it public there at once.\n\n" if yt_id else "")
                 + "👉 ✅ if it's good, or <b>reply to this video</b> with a note and I'll fix it.")[:1024]
     kb = {"inline_keyboard": [[{"text": "✅ Approve", "callback_data": f"ok:{clip_id}"},
                                {"text": "✏️ Note", "callback_data": f"note:{clip_id}"},
@@ -701,7 +842,7 @@ def main():
     c.report("clip_ready", clip=clip_id, message_id=msg["message_id"], file_id=(msg.get("video") or {}).get("file_id"),
              spec=spec, plan=prev, captions=caps, flags=flags, look=problems, checks=checks, rule=plan.get("rule") or "",
              proofread={"issues": n_issue, "fixed": n_fix}, shots=n_shots, minutes=round(mins, 1), usage=c.USAGE,
-             why=plan.get("why"), plan_flags=plan.get("flags") or [])
+             why=plan.get("why"), plan_flags=plan.get("flags") or [], youtube=yt_id, moved=round(moved, 1))
     c.log("clip sent")
 
 

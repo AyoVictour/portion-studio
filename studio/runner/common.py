@@ -95,14 +95,22 @@ def report(stage, **data):
     return api("/runner/report", body)
 
 
+class Final(RuntimeError):
+    """A failure another try on a fresh machine cannot fix (the moment isn't in the video, ...): the bot doesn't retry."""
+
+
 def guarded(main):
-    """Run main(); any crash goes to the bot with its traceback (private), the public log says only 'failed'."""
+    """Run main(); any crash goes to the bot with its traceback (private), the public log says only 'failed'.
+    The reason is kept whole enough to act on (25 Dec 2026: a cut plan failed its checks twice and which check
+    it was got lost): the step that was running, then the error's own words."""
     try:
         main()
     except SystemExit:
         raise
     except Exception as e:  # noqa: BLE001
-        report("failed", reason=f"{type(e).__name__}: {str(e)[:300]}", detail=traceback.format_exc()[-3000:])
+        step = next((x["step"] for x in reversed(STEPS) if not x["ok"]), "")
+        kind = "" if isinstance(e, Final) else f"{type(e).__name__}: "
+        report("failed", reason=f"{kind}{str(e)[:900]}", step=step, final=isinstance(e, Final), detail=traceback.format_exc()[-3000:])
         log("job failed (details sent to the bot)")
         sys.exit(1)
 
@@ -249,6 +257,34 @@ def quote_score(words, quote, around=None, window=150):
         if best > 0.97:
             break
     return round(best, 3)
+
+
+def find_quote(words, quote, near=None):
+    """Where a quote sits among timed words [(t, word)]: (score 0-1, the time of its first word).
+    Of equally good places, the one nearest `near` seconds (None = the first)."""
+    q = norm(quote)
+    toks = [(t, n) for t, w in words for n in norm(w)]
+    if not q or len(toks) < len(q):
+        return 0.0, 0.0
+    seq = [n for _, n in toks]
+    last = len(seq) - len(q)
+    sm = difflib.SequenceMatcher(None, autojunk=False)
+    sm.set_seq2(q)
+
+    def ratio(i):
+        sm.set_seq1(seq[i:i + len(q)])
+        return sm.ratio()
+    step = max(1, len(q) // 3) if len(seq) > 3000 else 1
+    coarse = sorted(((ratio(i), i) for i in range(0, last + 1, step)), reverse=True)[:6]
+    fine = {}
+    for _, i in coarse:
+        for k in range(max(0, i - step), min(last, i + step) + 1):
+            if k not in fine:
+                fine[k] = ratio(k)
+    top = max(fine.values())
+    good = [k for k, r in fine.items() if r >= top - 0.02]
+    k = min(good, key=lambda k: abs(toks[k][0] - near)) if near is not None else min(good)
+    return round(fine[k], 3), toks[k][0]
 
 
 # ---------- the brain: Sonnet on the editor's own plan, only through the Claude Code CLI ----------

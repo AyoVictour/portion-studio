@@ -113,6 +113,11 @@ jobs:
           echo "SETUP_SECONDS=$(( $(date +%s) - T0 ))" >> "$GITHUB_ENV"
 
       - name: Run
+        env:
+          # the brand channel's YouTube sign-in (empty until it is set up: then nothing is uploaded)
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
         run: |
           case "$KIND" in propose|make|listen|scout|lfplan|seek) ;; *) echo "unknown kind"; exit 1;; esac
           python "studio/runner/$KIND.py"
