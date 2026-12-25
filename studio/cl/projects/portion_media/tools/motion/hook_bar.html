@@ -36,6 +36,10 @@
   .rule { display: block; width: 46px; height: 3px; background: var(--gilt); border-radius: 2px; }
   .rule.l { transform-origin: right center; }
   .rule.r { transform-origin: left center; }
+
+  /* context: one line in our own words under the name, there from frame 0 and for the whole clip */
+  .context { position: absolute; left: 0; right: 0; top: __CONTEXT_TOP__px; height: 40px; line-height: 40px; text-align: center;
+             color: var(--linen); opacity: 0.82; font-weight: 600; font-size: __CONTEXT_SIZE__px; letter-spacing: 0.01em; white-space: nowrap; }
 </style>
 </head>
 <body>
@@ -47,6 +51,7 @@
     <span class="name" id="name">__LABEL__</span>
     <span class="rule r" id="ruleR"></span>
   </div>
+  __CONTEXT_HTML__
 </div>
 <script>
   const rings = document.getElementById("rings");

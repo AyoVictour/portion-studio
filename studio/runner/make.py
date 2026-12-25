@@ -157,20 +157,72 @@ def section_live(vid, live, out):
 def phrases(words, gap=0.32, most=14):
     """Section words grouped into short phrases (split at sentence ends and pauses): the cut plan picks whole phrases,
     so every cut falls between words."""
-    out, cur = [], []
+    runs, cur = [], []
     for i, w in enumerate(words):
-        if cur and (w["start"] - words[i - 1]["end"] > gap or len(cur) >= most):
-            out.append(cur)
+        pause = w["start"] - words[i - 1]["end"] if i else 0.0
+        # a real pause, or a smaller one right before a word that starts a clause
+        if cur and (pause > gap or (pause >= 0.12 and len(cur) >= 3 and opener(w))):
+            runs.append(cur)
             cur = []
         cur.append(i)
         # every sentence end closes a phrase, even a short one ("9th." must not open the next sentence's phrase, 28 Nov)
-        if re.search(r"[.?!]$", w["text"]) and not re.fullmatch(r"(Mr|Mrs|Dr|St|Rev|Prof|Pst|Ps|No)\.", w["text"]):
-            out.append(cur)
+        if sentence_end(w["text"]):
+            runs.append(cur)
             cur = []
     if cur:
-        out.append(cur)
+        runs.append(cur)
+    out = [p for r in runs for q in split_question(words, r) for p in split_run(words, q, most)]
     return [{"id": k, "w0": p[0], "w1": p[-1], "start": words[p[0]]["start"], "end": words[p[-1]]["end"],
              "text": " ".join(words[i]["text"] for i in p)} for k, p in enumerate(out)]
+
+
+def sentence_end(text):
+    return bool(re.search(r"[.?!]$", text)) and not re.fullmatch(r"(Mr|Mrs|Dr|St|Rev|Prof|Pst|Ps|No)\.", text)
+
+
+# words a clause usually starts with (Whisper often gives fast speech no full stops, so the words have to say it)
+OPENERS = {"why", "what", "how", "when", "where", "who", "and", "but", "so", "because", "if", "now", "then", "sometimes",
+           "listen", "look"}
+
+
+def opener(w):
+    return re.sub(r"[^a-z']", "", w["text"].lower()) in OPENERS
+
+
+QUESTION = {"why", "what", "how", "when", "where", "who"}
+
+
+def split_question(words, run):
+    """A stretch that ends in a question mark with no full stop before the question: the question starts at its last
+    question word, so it gets its own phrase ("...has done this | why are you clapping for the guy playing keyboard?")."""
+    if not words[run[-1]]["text"].endswith("?"):
+        return [run]
+    for k in range(len(run) - 3, 3, -1):
+        if re.sub(r"[^a-z']", "", words[run[k]]["text"].lower()) in QUESTION:
+            return [run[:k], run[k:]]
+    return [run]
+
+
+def split_run(words, run, most):
+    """A stretch with no pause and no full stop that is longer than `most` words: split it where the speaker pauses
+    longest, rather at the start of a clause, never one or two words into one (25 Dec 2026: the old split counted 14
+    words and closed, so "Why are" fell into the phrase before and the hook opened on "you clapping...")."""
+    out = []
+    while len(run) > most:
+        best, top = None, None
+        for k in range(5, min(most, len(run) - 3) + 1):          # the next phrase would start at run[k]
+            i = run[k]
+            score = words[i]["start"] - words[i - 1]["end"] + 0.002 * k
+            if opener(words[i]):
+                score += 0.12
+            if opener(words[run[k - 1]]) or opener(words[run[k - 2]]):
+                score -= 0.25
+            if top is None or score >= top:
+                best, top = k, score
+        out.append(run[:best])
+        run = run[best:]
+    out.append(run)
+    return out
 
 
 # ---------- 3. cut plan ----------
@@ -182,6 +234,7 @@ CUT_SCHEMA = {"type": "object", "required": ["ranges", "mono_first", "headline",
                   "mono_first": {"type": "boolean"}, "headline": {"type": "string"},
                   "hook_lines": {"type": "array", "minItems": 1, "maxItems": 3, "items": {"type": "string"}},
                   "hook_key": {"type": "string"}, "label": {"type": "string"}, "end_line": {"type": "string"},
+                  "context": {"type": "string"},
                   "flags": {"type": "array", "items": {"type": "string"}}, "why": {"type": "string"},
                   "rule": {"type": "string"}}}
 
@@ -194,9 +247,40 @@ def text_width(text, font, size):
 special_event, event_line = c.special_event, c.event_line
 
 
-def check_plan(ph, fmt, ev=None):
+MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"]
+
+
+def context_on(vid):
+    """The context line under the name: playbook settings.json {"context_card": true}, or {"only_videos": [...]} while
+    a new look is being tried on one clip."""
+    v = (c.playbook_file("settings.json", {}) or {}).get("context_card")
+    return bool(v) and (v is True or vid in (v.get("only_videos") or []))
+
+
+def context_check(p, date=None):
+    """The context line: one short line of ours that adds what the clip does not say, and no fact the brief didn't give."""
+    t = (p.get("context") or "").strip()
+    bad = []
+    if not 12 <= len(t) <= 56 or text_width(t, "Figtree-SemiBold.ttf", 30) > 900:
+        bad.append(f"context: one line of 12-56 characters (it is {len(t)}); it must fit one line on the screen")
+    if re.search(r"[#@\u2014\u2013!\"\u201c\u201d]", t) or t.endswith("."):
+        bad.append("context: no hashtag, quote marks, dash, exclamation mark or closing full stop")
+    low = lambda x: re.sub(r"[^a-z0-9 ]", "", x.lower())
+    if low(t) and (low(t) in low(p["headline"]) or low(p["headline"]) in low(t) or low(t) == low(p["label"])):
+        bad.append("context: it repeats the headline or the label; say what they don't (where, when, to whom, what he was teaching)")
+    if date and len(date) == 8:                                    # YYYYMMDD: a year or month named must be the video's
+        yrs = re.findall(r"\b(?:19|20)\d\d\b", t)
+        if any(y != date[:4] for y in yrs):
+            bad.append(f"context: the year must be the video's ({date[:4]}) or left out")
+        named = [m for m in MONTHS if re.search(r"\b" + m + r"\b", t.lower())]
+        if any(m != MONTHS[int(date[4:6]) - 1] for m in named):
+            bad.append(f"context: the month must be the video's ({MONTHS[int(date[4:6]) - 1].title()}) or left out")
+    return bad
+
+
+def check_plan(ph, fmt, ev=None, ctx=False, date=None):
     def check(p):
-        bad = []
+        bad = context_check(p, date) if ctx else []
         if ev and ev["name"].lower() not in p["label"].lower() and "testimony" not in p["label"].lower():
             bad.append(f"label: at this special service it must start with the event: \"{ev['name']} · <preacher>\"")
         n = len(ph)
@@ -231,7 +315,9 @@ def check_plan(ph, fmt, ev=None):
 
 def plan_user(pay, m, ph, yt_text, examples):
     mo = pay["moment"]
-    lines = [f"Sermon: {m.get('title')}", f"Channel: {m.get('channel')}", *event_line(special_event(m.get("title"))),
+    d8 = str(m.get("upload_date") or "")
+    when = [f"Date of the video: {int(d8[6:8])} {MONTHS[int(d8[4:6]) - 1].title()} {d8[:4]}"] if len(d8) == 8 and d8.isdigit() else []
+    lines = [f"Sermon: {m.get('title')}", f"Channel: {m.get('channel')}", *when, *event_line(special_event(m.get("title"))),
              f"Preacher (as shown on screen): {(pay.get('preacher') or {}).get('label') or 'check the transcript and the channel'}",
              f"Format: {mo.get('format', 'short')}",
              f"The picked moment: hook \"{mo.get('hook_quote')}\"; idea for the headline: \"{mo.get('headline')}\"; why: {mo.get('why')}", ""]
@@ -274,14 +360,50 @@ def quietest(env, t0, t1):
     return k / 100.0 + 0.005
 
 
-def snap(words, ph, plan, env, sec_len):
+def on_sound(env, floor, t):
+    """The same test pm_clip's cut check uses: the 40 ms around a cut edge are more than 12 dB over the room."""
+    a, b = max(0, int((t - 0.02) * 100)), min(len(env), int((t + 0.02) * 100) + 1)
+    if b <= a:
+        return False
+    return 10 * np.log10(np.mean(10 ** (env[a:b] / 10)) + 1e-12) > floor + 12
+
+
+def start_in(words, env, w0):
+    lo = max((words[w0 - 1]["start"] if w0 > 0 else 0.0) + 0.12, words[w0]["start"] - 0.6)
+    return quietest(env, lo, max(lo + 0.02, words[w0]["start"] - 0.04))
+
+
+def snap(words, ph, plan, env, sec_len, notes=None):
     """Range edges from phrases: start in the quiet 0.1-0.45 s before the first word, end in the quiet after the last
-    word (never within 0.3 s of it when the pause allows); the last range runs on into the room's response."""
+    word (never within 0.3 s of it when the pause allows); the last range runs on into the room's response.
+    Two ranges that follow each other in the sermon become one (no seam to hear, no words said twice). A start that
+    still lands on sound moves back, word by word inside the same sentence, to the first real pause (25 Dec 2026);
+    if there is none, `notes` gets a line for the editor."""
     out = []
-    rs = plan["ranges"]
+    rs = []
+    for r in plan["ranges"]:
+        if rs and r["from"] == rs[-1]["to"] + 1:
+            rs[-1] = dict(rs[-1], to=r["to"])
+        else:
+            rs.append(dict(r))
+    floor = float(np.percentile(env, 10)) if len(env) else 0.0
     hold = 0.0
     for k, r in enumerate(rs):
         w0, w1 = ph[r["from"]]["w0"], ph[r["to"]]["w1"]
+        if on_sound(env, floor, start_in(words, env, w0)):
+            j, found = w0, False
+            while j > 0 and w0 - j < 4 and words[w0]["start"] - words[j - 1]["start"] < 2.0 and not sentence_end(words[j - 1]["text"]):
+                j -= 1
+                if not on_sound(env, floor, start_in(words, env, j)):
+                    found = True
+                    break
+            if found:
+                c.log(f"range {k + 1}: no pause before its first word, start moved {w0 - j} word(s) back to a pause")
+                w0 = j
+            elif notes is not None:
+                notes.append({"k": k, "t": 0, "text": " ".join(w["text"] for w in words[w0:w0 + 5]),
+                              "why": ("the clip opens" if k == 0 else f"part {k + 1} starts") + " while the speaker is still talking "
+                                     "(no pause to cut in): listen to that join"})
         t_in, t_out = words[w0]["start"], words[w1]["end"]
         prev_start = words[w0 - 1]["start"] if w0 > 0 else 0.0
         next_start = words[w1 + 1]["start"] if w1 + 1 < len(words) else sec_len
@@ -430,7 +552,7 @@ def frame_and_fit(spec):
         top = float(np.percentile(tops, 10))
         tb["src_y"] = int(max(0, min(150, top - 70)))
         chin = float(np.percentile(chins, 90))
-        if float(np.median(hs)) > 250 or 625 + (chin - tb["src_y"]) * tb["scale"] > 1035:
+        if float(np.median(hs)) > 250 or tb["h"] + (chin - tb["src_y"]) * tb["scale"] > 1035:
             tb["scale"] = 0.85                                    # big close-ups: a little wider so the chin clears the subtitles
     return fit, tb, len(shots)
 
@@ -705,11 +827,16 @@ def main():
     system = c.scrub(c.prompt("cut")).replace("{rules}", c.scrub(c.playbook_file("rules/house.md", "")))
     if pay.get("rules"):
         system += "\n\nRules learned from the editor's reviews (follow them):\n- " + "\n- ".join(pay["rules"])
+    ctx_on = context_on(vid) and fmt != "long"
     try:
         with c.Step("cut plan"):
-            plan = c.brain(system, plan_user(pay, m, ph, yt_text, examples), CUT_SCHEMA, check=check_plan(ph, fmt, special_event(m.get("title"))), label="cut plan")
+            plan = c.brain(system, plan_user(pay, m, ph, yt_text, examples), CUT_SCHEMA, check=check_plan(ph, fmt, special_event(m.get("title")), ctx_on, str(m.get("upload_date") or "")), label="cut plan")
         env = envelope(sec)
-        ranges, hold = snap(words, ph, plan, env, sec_len)
+        cut_notes = []
+        ranges, hold = snap(words, ph, plan, env, sec_len, cut_notes)
+        for n in cut_notes:                                     # where that join is in the finished clip
+            n["t"] = round(sum(y - x for x, y in ranges[:n.pop("k")]), 1)
+        pre_flags += cut_notes
         mono = []
         if plan.get("mono_first") and len(ranges) > 1:
             mono = [[0, round(ranges[0][1] - ranges[0][0], 2)]]
@@ -722,6 +849,14 @@ def main():
                 "framing": {}, "scripture": [], "mono": mono, "fixes": [], "topbar": {"h": 625, "scale": 1.0, "src_y": 150},
                 "hook_y": 290, "label_y": 292 + 96 * n_lines, "logo_boxes": [], "hold": hold,
                 "end_card": {"question": plan["end_line"]}, "loop_seam": True}
+        if ctx_on:
+            # the line sits under the name inside the bar; a 3-line headline moves up to the safe zone's edge and the
+            # bar grows by 19 px so the line has room
+            if n_lines >= 3:
+                spec.update(hook_y=272, label_y=528, context={"text": plan["context"].strip(), "y": 584})
+                spec["topbar"]["h"] = 644
+            else:
+                spec.update(context={"text": plan["context"].strip(), "y": spec["label_y"] + 62})
         if timing_whisper:
             spec["timing"] = "whisper"
         manifest = {"vocabulary": vocab, "snippets": [spec]}
@@ -848,7 +983,19 @@ def main():
     prev = {"ranges_source": [[round(x + a, 2), round(y + a, 2)] for x, y in ranges],
             "ranges_text": [" ".join(w["text"] for w in words if x <= w["start"] < y)[:400] for x, y in ranges],
             "headline": plan["headline"], "hook_lines": plan["hook_lines"], "end_line": plan["end_line"], "label": plan["label"],
-            "mono_first": plan.get("mono_first")}
+            "mono_first": plan.get("mono_first"), "context": (spec.get("context") or {}).get("text")}
+    if ctx_on and (c.playbook_file("settings.json", {}) or {}).get("context_card") is not True:
+        # a look on trial: one still of the top of the clip goes to the editor with it, so he judges the look itself
+        try:
+            still = os.path.join(WORK, "context_frame.jpg")
+            sh(["ffmpeg", "-y", "-v", "error", "-ss", "2.5", "-i", out, "-frames:v", "1", "-q:v", "2", still])
+            with open(still, "rb") as f:
+                ph_msg = c.tg("sendPhoto", files={"photo": f}, chat_id=c.TG_CHAT, reply_to_message_id=msg["message_id"],
+                              caption="A still from this clip: the new line under the name says where and when this is, "
+                                      "in our own words. It is on this one clip only until you say yes.")
+            checks["frame_file"] = (ph_msg.get("photo") or [{}])[-1].get("file_id")
+        except Exception as e:
+            c.log(f"context still not sent: {str(e)[:120]}")
     c.report("clip_ready", clip=clip_id, message_id=msg["message_id"], file_id=(msg.get("video") or {}).get("file_id"),
              spec=spec, plan=prev, captions=caps, flags=flags, look=problems, checks=checks, rule=plan.get("rule") or "",
              proofread={"issues": n_issue, "fixed": n_fix}, shots=n_shots, minutes=round(mins, 1), usage=c.USAGE,

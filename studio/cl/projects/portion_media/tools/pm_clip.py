@@ -51,6 +51,7 @@ BRAND_FONTS = os.path.join(BRAND, "fonts")
 # with "bug_wordmark_on-dark", the wordmark alone, while the mark was being redrawn)
 BUG = "bug_horizontal_on-dark"
 SUB_SIZE, HOOK_SIZE, LABEL_SIZE = 84, 74, 34     # Figtree sizes, calibrated on a real frame
+CONTEXT_SIZE = 30                                  # the context line under the name (Figtree SemiBold)
 SUB_Y = 1105                                       # subtitle line centre
 SUB_TOP = SUB_Y - 60                               # top of a subtitle line (for layout above it)
 STICKY = 260          # px: keep following the tracked face if one is this close, else take the largest
@@ -516,10 +517,15 @@ def hook_bar(work, name, s, fps):
     hook_top = int(s.get("hook_y", SAFE['top'] + 62))
     line_h = round(HOOK_SIZE * 1.04)
     label_top = int(s.get("label_y", SAFE['top'] + 84 + len(lines) * 100))
+    # s["context"] = {"text": one line in our own words, "y": px}: what a stranger needs to follow the clip, under the
+    # name for the whole clip (25 Dec 2026: on-screen text that adds context is what makes a clip ours)
+    ctx = s.get("context") or {}
+    ctx_html = f'<div class="context">{htmlmod.escape(ctx["text"])}</div>' if ctx.get("text") else ""
     tokens = {"__W__": W, "__H__": h, "__CX__": W // 2, "__CY__": hook_top + len(lines) * line_h // 2,
               "__HOOK_TOP__": hook_top, "__HOOK_MID__": len(lines) * line_h // 2, "__HOOK_SIZE__": HOOK_SIZE,
               "__LINE_H__": line_h, "__LABEL_TOP__": label_top, "__LABEL_SIZE__": LABEL_SIZE,
-              "__HOOK_HTML__": hook_html, "__LABEL__": htmlmod.escape(s["label"])}
+              "__HOOK_HTML__": hook_html, "__LABEL__": htmlmod.escape(s["label"]),
+              "__CONTEXT_TOP__": int(ctx.get("y", label_top + 62)), "__CONTEXT_SIZE__": CONTEXT_SIZE, "__CONTEXT_HTML__": ctx_html}
     page = open(os.path.join(motion, "hook_bar.html"), encoding="utf-8").read()
     for k, v in tokens.items():
         page = page.replace(k, str(v))
@@ -560,6 +566,7 @@ def build_ass(words, s, duration):
         f"Style: Hook,Figtree ExtraBold,{HOOK_SIZE},{WHITE},{WHITE},&H00171A0F,&H96171A0F,0,0,0,0,100,100,0,0,1,0,3,8,80,80,0,1",
         f"Style: Label,Figtree SemiBold,{LABEL_SIZE},{GOLD},{GOLD},&H00171A0F,&H96171A0F,0,0,0,0,100,100,3,0,1,0,2,8,80,80,0,1",
         f"Style: Credit,Figtree SemiBold,26,{MUTED},{MUTED},&H00171A0F,&H96171A0F,0,0,0,0,100,100,0,0,1,0,2,8,80,80,0,1",
+        f"Style: Context,Figtree SemiBold,{CONTEXT_SIZE},{MUTED},{MUTED},&H00171A0F,&H96171A0F,0,0,0,0,100,100,0,0,1,0,2,8,80,80,0,1",
         # date chip for merged clips: Linen text on a Heartwood box (BorderStyle 3 boxes use OutlineColour)
         f"Style: Date,Figtree SemiBold,28,{WHITE},{WHITE},&H33171A0F,&H33171A0F,0,0,0,0,100,100,2,0,3,9,0,8,80,80,0,1",
         "Style: Mask,Figtree,20,&H00171A0F,&H00171A0F,&H00171A0F,&H00171A0F,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1",
@@ -589,6 +596,8 @@ def build_ass(words, s, duration):
         for la, lb in parts:
             lfade = "{\\fad(250,250)}" if la > 0 else ""
             lines.append(f"Dialogue: 0,{xf.ass_time(la)},{xf.ass_time(lb)},Label,,0,0,0,,{{\\pos({W // 2},{label_y})}}{lfade}{xf.ass_escape(s['label'].upper())}")
+        if (s.get("context") or {}).get("text"):      # the hook bar draws it on topbar clips; this is the plain-text twin
+            lines.append(f"Dialogue: 0,{xf.ass_time(a)},{xf.ass_time(b)},Context,,0,0,0,,{{\\pos({W // 2},{s['context'].get('y', label_y + 62)})}}{fade}{xf.ass_escape(s['context']['text'])}")
         if s.get("credit"):                           # off by default since 2026-09-25: credit lives in the caption
             lines.append(f"Dialogue: 0,{xf.ass_time(a)},{xf.ass_time(b)},Credit,,0,0,0,,{{\\pos({W // 2},{label_y + 50})}}{fade}{xf.ass_escape(s['credit'])}")
     # s["punch"] = {"lines": [...], "dur": s, "y": px}: the closing line pops up big over the speaker right after he says
@@ -671,7 +680,8 @@ def render(sermon, name):
         sys.exit(f"{final} is not proofread yet")
     words = [w for w in data["words"] if w["text"].strip()]
     text_all = " ".join(w["text"] for w in words) + s["headline"] + s["label"] + s.get("credit", "") + \
-        "".join(c["ref"] + c["text"] for c in s.get("scripture", [])) + "".join(d["text"] for d in s.get("dates", []))
+        "".join(c["ref"] + c["text"] for c in s.get("scripture", [])) + "".join(d["text"] for d in s.get("dates", [])) + \
+        (s.get("context") or {}).get("text", "")
     missing = missing_glyphs(text_all)
     if missing:
         sys.exit(f"font is missing glyphs for {missing}")
