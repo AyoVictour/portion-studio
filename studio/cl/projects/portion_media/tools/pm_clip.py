@@ -777,7 +777,9 @@ def render(sermon, name, machine=None):
             # exactly the planned frames: "-shortest" cut the last one when the sound ended a hair earlier (25 Dec 2026)
             tail = ["-map", "[v]", "-map", "[aout]", "-t", f"{duration:.6f}", *venc, "-c:a", "aac", "-b:a", "192k"]
         else:
-            g = graph.replace("__HEAD__", f"setpts=(N+{f0})/FRAME_RATE/TB,").replace("__TAIL__", ",setpts=PTS-STARTPTS")
+            g = graph.replace("__HEAD__", f"setpts=round((N+{f0})/FRAME_RATE/TB),").replace("__TAIL__", ",setpts=PTS-STARTPTS")
+            # round(): setpts drops the decimals, and 409.9999 became frame 409: a subtitle came one frame late and a
+            # piece could end one frame long (found by the silent proof, 29 Dec 2026)
             target = part_file(work, name, f0, base=True)[:-4] + ".partial.mp4"
             tail = ["-map", "[v]", "-an", *venc]
         cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *inputs, "-filter_complex", g, *tail,
@@ -1063,7 +1065,7 @@ def variants(sermon, name, part=None):
         f0, f1, n_all, fps_all = part
         src, dur = part_file(work, name, f0, base=True), n_all / fps_all
         t_end = f1 / fps_all
-        head = f"[0:v]setpts=PTS+{f0 / fps_all:.6f}/TB,split[pa][pb]"
+        head = f"[0:v]setpts=round(PTS+{f0 / fps_all:.9f}/TB),split[pa][pb]"
     else:
         # the length every timed layer is placed by comes from the planned frames, as in a shared render (the file's own
         # length can differ by a frame, which moved the progress bar, the end card and the loop seam)
