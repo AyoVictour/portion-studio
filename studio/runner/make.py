@@ -92,7 +92,7 @@ def section_check(vid, a, b, sec):
         o = sh(["ffmpeg", "-v", "error", "-i", f, "-map", f"0:{s}:0", "-c", "copy", "-f", "framemd5", "-"]).stdout
         return [l.rsplit(",", 1)[-1].strip() for l in o.splitlines() if l and not l.startswith("#")]
 
-    res = {"old_way_s": took, "seconds": [duration(sec), duration(old)]}
+    res = {"fast_way_used": FAST["used"], "fast_way_s": FAST["s"], "old_way_s": took, "seconds": [duration(sec), duration(old)]}
     for s in ("v", "a"):
         x, y = prints(sec, s), prints(old, s)
         res[s] = {"packets": [len(x), len(y)], "same": len(set(x) & set(y)), "first_same": bool(x and y and x[0] == y[0]),
@@ -100,9 +100,14 @@ def section_check(vid, a, b, sec):
     os.remove(old)
     return res
 
+FAST = {"used": False, "s": None}      # whether the section came the fast way (a silent proof reports it)
+
+
 def section_vod(vid, a, b, out, fast=True):
+    t0 = time.time()
     if fast and fastsec.fetch(vid, a, b, out, FMT) and duration(out) >= (b - a) - 3:
         c.log("section: fast way")
+        FAST.update(used=True, s=round(time.time() - t0))
         return
     for attempt in range(1, 7):
         if os.path.exists(out) and duration(out) >= (b - a) - 3:

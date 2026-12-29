@@ -80,14 +80,16 @@ def ranges(url, spans, folder, agent, timeout):
         if not need:
             break
         with open(cfg, "w") as f:
-            f.write("\n".join(f'url = "{url}"\nrange = "{spans[i][0]}-{spans[i][1] - 1}"\noutput = "{names[i]}"\n' for i in need))
+            # "next" gives every range its own options: without it one `range` counts for all of them (29 Dec 2026)
+            f.write("next\n".join(f'url = "{url}"\nrange = "{spans[i][0]}-{spans[i][1] - 1}"\noutput = "{names[i]}"\n'
+                                  f'user-agent = "{agent}"\nsilent\nlocation\nfail\nremove-on-error\nmax-time = 60\nretry = 2\nretry-delay = 2\n'
+                                  for i in need))
         try:
-            subprocess.run(["curl", "-sL", "--fail", "--remove-on-error", "--parallel", "--parallel-max", "6", "--max-time", "60",
-                            "--retry", "2", "--retry-delay", "2", "-A", agent, "-K", cfg], capture_output=True, timeout=timeout)
+            subprocess.run(["curl", "--parallel", "--parallel-max", "6", "-K", cfg], capture_output=True, timeout=timeout)
         except subprocess.TimeoutExpired:
             pass
     if any(not os.path.exists(n) or os.path.getsize(n) != y - x for n, (x, y) in zip(names, spans)):
-        raise ValueError("some ranges didn't arrive")
+        raise ValueError(f"{sum(not os.path.exists(n) for n in names)} of {len(names)} ranges didn't arrive ({os.path.basename(folder)})")
     return b"".join(open(n, "rb").read() for n in names)
 
 
@@ -100,6 +102,8 @@ def stream(fm, a, b, folder):
     mine = pieces_for(pieces, a, b)
     lo, hi = mine[0][0], mine[-1][1]
     body = ranges(fm["url"], [(x, min(hi, x + CHUNK)) for x in range(lo, hi, CHUNK)], os.path.join(folder, "body"), agent, 150)
+    if any(body[x - lo + 4:x - lo + 8] not in (b"moof", b"styp", b"emsg", b"prft") for x, _, _, _ in mine):
+        raise ValueError("the bytes are not where the index says")
     raw, plain = os.path.join(folder, "raw.mp4"), os.path.join(folder, "plain.mp4")
     with open(raw, "wb") as f:
         f.write(head[:before] + body)
