@@ -12,6 +12,7 @@ import re
 import shutil
 import struct
 import subprocess
+import time
 
 import common as c
 
@@ -131,6 +132,11 @@ def fetch(vid, a, b, out, fmt):
         if len(fms) != 2 or any(f.get("ext") not in ("mp4", "m4a") or f.get("protocol") != "https" for f in fms):
             raise ValueError("not a plain mp4 + m4a pair: " + " ".join(f"{f.get('format_id')}/{f.get('ext')}/{f.get('protocol')}" for f in fms))
         fms.sort(key=lambda f: f.get("vcodec") == "none")
+        # YouTube opens an address a few seconds after giving it out; asked earlier it answers 403 (29 Dec 2026).
+        # yt-dlp's own downloader waits for the same moment
+        wait = max(float(f.get("available_at") or 0) for f in fms) - time.time()
+        c.log(f"addresses open in {max(0, wait):.0f} s")
+        time.sleep(min(60, max(0.0, wait) + 1))
         cmd = ["ffmpeg", "-y", "-v", "error"]
         for k, fm in enumerate(fms):
             f, t0 = stream(fm, a, b, os.path.join(tmp, str(k)))
