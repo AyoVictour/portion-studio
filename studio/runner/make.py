@@ -23,6 +23,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import common as c  # noqa: E402
+import fastsec  # noqa: E402
 import parts  # noqa: E402
 import yt_upload  # noqa: E402
 
@@ -81,7 +82,28 @@ def hear(sec, vocab):
 
 # ---------- 1. the section ----------
 
-def section_vod(vid, a, b, out):
+def section_check(vid, a, b, sec):
+    """A silent proof run also fetches the section the old way and compares: same pictures, same sound, same start?"""
+    old, t0 = sec[:-4] + "_old.mp4", time.time()
+    section_vod(vid, a, b, old, fast=False)
+    took = round(time.time() - t0)
+
+    def prints(f, s):
+        o = sh(["ffmpeg", "-v", "error", "-i", f, "-map", f"0:{s}:0", "-c", "copy", "-f", "framemd5", "-"]).stdout
+        return [l.rsplit(",", 1)[-1].strip() for l in o.splitlines() if l and not l.startswith("#")]
+
+    res = {"old_way_s": took, "seconds": [duration(sec), duration(old)]}
+    for s in ("v", "a"):
+        x, y = prints(sec, s), prints(old, s)
+        res[s] = {"packets": [len(x), len(y)], "same": len(set(x) & set(y)), "first_same": bool(x and y and x[0] == y[0]),
+                  "last_same": bool(x and y and x[-1] == y[-1])}
+    os.remove(old)
+    return res
+
+def section_vod(vid, a, b, out, fast=True):
+    if fast and fastsec.fetch(vid, a, b, out, FMT) and duration(out) >= (b - a) - 3:
+        c.log("section: fast way")
+        return
     for attempt in range(1, 7):
         if os.path.exists(out) and duration(out) >= (b - a) - 3:
             return
@@ -942,6 +964,10 @@ def main():
                     a, b, sec = move_to(moved)
                     c.log(f"re-anchored on the replay ({moved:+.0f} s)")
             section_vod(vid, a, b, sec)
+    sec_check = None
+    if pay.get("proof_only"):
+        with c.Step("section, the old way (compare)"):
+            sec_check = section_check(vid, a, b, sec)
     with c.Step("whisper"):
         vocab = ", ".join(filter(None, [(pay.get("preacher") or {}).get("label"), m.get("channel")] + (pay.get("names") or [])))[:600]
         words = hear(sec, vocab)
@@ -1046,7 +1072,7 @@ def main():
             os.utime(os.path.join(WORK, NAME + ".track.npz"))
         S = {"pay": pay, "m": m, "fmt": fmt, "clip_id": clip_id, "vid": vid, "plan": plan, "manifest": manifest, "ranges": ranges,
              "a": a, "words": words, "fixed": fixed, "flags": flags, "warns": warns, "n_fix": n_fix, "n_issue": n_issue,
-             "n_shots": n_shots, "moved": moved, "ctx_on": ctx_on, "plan_qa": plan_qa}
+             "n_shots": n_shots, "moved": moved, "ctx_on": ctx_on, "plan_qa": plan_qa, "sec_check": sec_check}
         tr = np.load(os.path.join(WORK, NAME + ".track.npz"))
         of, S["proof"] = machines(pay, vid, int(tr["n"]) / float(tr["fps"]))
         if of:
@@ -1383,6 +1409,8 @@ def staged():
     if S.get("proof"):
         with c.Step("proof: the whole render on one machine, compared"):
             S["proof_result"] = proof(os.path.join(SERMON, "clips", NAME + ".mp4"))
+            S["proof_result"]["section"] = S.get("sec_check")
+            S["proof_result"]["label"] = (S.get("plan") or {}).get("label")
         if S["pay"].get("proof_only"):
             # a maintainer's test (payload "proof_only"): the numbers and frames go into the QC sheet, nothing is sent
             qc_sheet(os.path.join(SERMON, "clips", NAME + ".mp4"), duration(os.path.join(SERMON, "clips", NAME + ".mp4")))
