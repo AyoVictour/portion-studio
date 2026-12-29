@@ -400,13 +400,16 @@ TESTIMONY = re.compile(r"testimon|testif", re.I)
 NOT_THE_PREACHER = re.compile(r"\b(guest|member|sister|brother|congregant|testifier|unknown)\b", re.I)
 
 
-def is_testimony(mo):
+def is_testimony(mo, heard=""):
     """The picked moment is somebody's testimony told by that person (a member, a guest), not the preacher's own
     words: the card's speaker is not the preacher and the card calls it a testimony (clip 18, 25 Dec 2026: a
     woman's testimony went out under the pastor's name alone)."""
     who = str(mo.get("speaker") or "")
     said = " ".join(str(mo.get(k) or "") for k in ("why", "headline", "judge", "speaker"))
-    return bool(NOT_THE_PREACHER.search(who) and TESTIMONY.search(said))
+    if re.search(r"preach|pastor|bishop|apostle|minister|prophet|\bhost\b", who, re.I):
+        return False                                    # a guest PREACHER's message is not a testimony
+    # 29 Dec 2026: the card said "family story", never the word, while the woman herself said it: her words count too
+    return bool(NOT_THE_PREACHER.search(who) and TESTIMONY.search(said + ("" if re.search("unknown", who, re.I) else " " + heard)))
 
 
 def check_plan(ph, fmt, ev=None, ctx=False, date=None, heard="", state=None, testimony=False):
@@ -470,7 +473,7 @@ def plan_user(pay, m, ph, yt_text, examples):
              *([f"Who speaks in the picked moment (from its card): {mo.get('speaker')}"] if mo.get("speaker") else []),
              *(["This is a member's or guest's testimony, told by that person: the label names the programme and says "
                 "\"testimony\" before the host's name, and the headline tells that person's story (never credit it to the preacher)."]
-               if is_testimony(mo) else []),
+               if is_testimony(mo, " ".join(p["text"] for p in ph)) else []),
              f"The picked moment: hook \"{mo.get('hook_quote')}\"; idea for the headline: \"{mo.get('headline')}\"; why: {mo.get('why')}", ""]
     if examples:
         lines += ["Clips the editor approved (headline | hook lines | end line):"]
@@ -686,7 +689,7 @@ def frame_and_fit(spec):
     fr = spec.get("framing", {})
     a = pm.analyse(clip)
     x0, shots = pm.track(a, fr.get("dark_cue", False), fr.get("overrides"), fr.get("x0_range"), fr.get("cuts"))
-    fit, tops, chins, hs = [], [], [], []
+    fit, tops, chins, hs, faces = [], [], [], [], []
     for k, (s0, s1) in enumerate(shots):
         sampled = [i for i in range(s0, s1) if i in a["faces"]]
         biggest = [max(a["faces"][i], key=lambda f: f["w"]) for i in sampled if a["faces"][i]]
@@ -698,6 +701,7 @@ def frame_and_fit(spec):
             tops += [f["cy"] - 0.85 * f["h"] for f in biggest]
             chins += [f["cy"] + 0.65 * f["h"] for f in biggest]
             hs += [f["h"] for f in biggest]
+            faces += [(f["cy"], f["h"]) for f in biggest]
     np.savez(os.path.join(WORK, NAME + ".track.npz"), x0=x0, n=a["n"], fps=a["fps"], shots=np.array(shots))
     pm.shot_sheet(clip, a, x0, shots, os.path.join(WORK, NAME + "_shots.png"))
     pm.audit_sheet(clip, x0, os.path.join(WORK, NAME + "_audit.jpg"))
@@ -708,26 +712,43 @@ def frame_and_fit(spec):
         chin = float(np.percentile(chins, 90))
         if float(np.median(hs)) > 250 or tb["h"] + (chin - tb["src_y"]) * tb["scale"] > 1035:
             tb["scale"] = 0.85                                    # big close-ups: a little wider so the chin clears the subtitles
-        tb.update(clear_face(tb, top, chin))
+        tb.update(clear_face(tb, faces))
     return fit, tb, len(shots)
 
 
 SUB_CLEAR = 1035       # output px: a chin above this line is clear of the subtitles (they start at 1045)
 
 
-def clear_face(tb, top, chin):
+FULL_WIDTH = 0.5625    # at this scale the broadcast's whole width is on screen, nothing cut at the sides
+
+
+def clear_face(tb, faces):
     """The face must sit between the headline bar and the subtitles. When it sits low in the broadcast's picture (a
     phone video shown inside a slide: clip 18, 25 Dec 2026, the subtitles and our logo lay over the woman's mouth for
-    the whole clip), the picture is lifted so the head starts just under the bar, and only if the chin still reaches
-    the subtitles is it shown smaller, down to 0.7. `top` / `chin` are source px. Returns the topbar values to change
-    (nothing when the face is already clear)."""
-    if tb["h"] + (chin - tb["src_y"]) * tb["scale"] <= SUB_CLEAR:
+    the whole clip), the picture is lifted, and made smaller only as far as needed, down to the broadcast's full width.
+    `faces` = every sampled face as (centre y, height) in source px: the place is chosen by how many of them are clear,
+    so one odd face or a speaker who moves about doesn't decide it (29 Dec 2026: the highest and lowest face did, and
+    her mouth stayed covered). Returns the topbar values to change (nothing when the faces are already clear)."""
+    cy, fh = np.array([f[0] for f in faces], float), np.array([f[1] for f in faces], float)
+    top, chin = cy - 0.65 * fh, cy + 0.65 * fh                   # a little hair may go under the bar, never the forehead
+
+    def bad(src_y, scale):
+        covered = tb["h"] + (chin - src_y) * scale > SUB_CLEAR
+        cut = top < src_y
+        return float(np.mean(covered)), float(np.mean(cut))
+    now = bad(tb["src_y"], tb["scale"])
+    if now[0] <= 0.1:
         return {}
-    src_y = int(max(0, min(480, top - 40)))                      # past the usual 150: the face is low, not the camera
-    scale = float(tb["scale"])
-    if tb["h"] + (chin - src_y) * scale > SUB_CLEAR:
-        scale = max(0.7, min(scale, round((SUB_CLEAR - tb["h"]) / max(1.0, chin - src_y), 3)))
-    return {"src_y": src_y, "scale": scale}
+    best = (sum(now), 0, tb["src_y"], tb["scale"])
+    for k, scale in enumerate(sorted({float(tb["scale"]), 0.85, 0.77, 0.7, 0.63, FULL_WIDTH}, reverse=True)):
+        if scale > tb["scale"]:
+            continue
+        here = min((sum(bad(y, scale)), k, y, scale) for y in range(0, 481, 10))
+        if here[0] < best[0] - 0.02:
+            best = here
+        if best[0] <= 0.1:                                       # the largest picture that keeps nine faces in ten clear
+            break
+    return {"src_y": int(best[2]), "scale": best[3]}
 
 
 # ---------- 7. look ----------
@@ -1018,7 +1039,7 @@ def main():
         with c.Step("cut plan"):
             plan = c.brain(system, plan_user(pay, m, ph, yt_text, examples), CUT_SCHEMA, check=check_plan(ph, fmt, special_event(m.get("title")), ctx_on,
                                              "rebroadcast" if REBROADCAST.search(m.get("title") or "") else str(m.get("upload_date") or ""),
-                                             heard_all, plan_qa, is_testimony(mo)), label="cut plan")
+                                             heard_all, plan_qa, is_testimony(mo, " ".join(p["text"] for p in ph))), label="cut plan")
         env = envelope(sec)
         cut_notes = []
         ranges, hold = snap(words, ph, plan, env, sec_len, cut_notes)
