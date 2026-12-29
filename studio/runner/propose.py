@@ -151,6 +151,12 @@ def main():
                 continue
             good.append(p)
         if not good:
+            if not cands:
+                # the reader proposed nothing at all (a prayer meeting with no story or teaching in it): that is an
+                # answer, not a failure. The bot says "no strong moments" and does not read the video again.
+                c.report("proposals", info=info, proposals=[], candidates=0, usage=c.USAGE)
+                c.log("nothing proposed")
+                return
             c.report("failed", info=info, reason="no proposal passed the quote check")
             return
         judge_user = head + "\nCandidates (each with the transcript around it):\n\n" + "\n\n".join(

@@ -489,6 +489,25 @@ def hook_text(s):
     return hook
 
 
+LABEL_MIN = 26                                     # the name line never gets smaller than this
+LABEL_ROOM = W - 2 * (46 + 22) - 2 * 24            # between the two short rules, with a margin to the screen's edges
+
+
+def label_width(text, size):
+    """The name line as hook_bar.html draws it: capitals, 0.09 em between letters."""
+    t = text.upper()
+    return font("Figtree-SemiBold.ttf", size).getlength(t) + 0.09 * size * len(t)
+
+
+def label_size(text):
+    """LABEL_SIZE, or the largest smaller size at which the whole line fits (28 Dec 2026: "YOUNG MINISTERS RETREAT
+    2026 · PASTOR E.A. ADEBOYE" ran off both edges of the bar)."""
+    size = LABEL_SIZE
+    while size > LABEL_MIN and label_width(text, size) > LABEL_ROOM:
+        size -= 1
+    return size
+
+
 def motion_hook(s):
     """True when the hook and name come from the HyperFrames hook bar (tools/motion) instead of ASS text: every
     topbar clip (the editor picked it on 2026-10-09), unless "hook_motion": false, or the hook has to step aside
@@ -523,7 +542,7 @@ def hook_bar(work, name, s, fps):
     ctx_html = f'<div class="context">{htmlmod.escape(ctx["text"])}</div>' if ctx.get("text") else ""
     tokens = {"__W__": W, "__H__": h, "__CX__": W // 2, "__CY__": hook_top + len(lines) * line_h // 2,
               "__HOOK_TOP__": hook_top, "__HOOK_MID__": len(lines) * line_h // 2, "__HOOK_SIZE__": HOOK_SIZE,
-              "__LINE_H__": line_h, "__LABEL_TOP__": label_top, "__LABEL_SIZE__": LABEL_SIZE,
+              "__LINE_H__": line_h, "__LABEL_TOP__": label_top, "__LABEL_SIZE__": label_size(s["label"]),
               "__HOOK_HTML__": hook_html, "__LABEL__": htmlmod.escape(s["label"]),
               "__CONTEXT_TOP__": int(ctx.get("y", label_top + 62)), "__CONTEXT_SIZE__": CONTEXT_SIZE, "__CONTEXT_HTML__": ctx_html}
     page = open(os.path.join(motion, "hook_bar.html"), encoding="utf-8").read()
@@ -755,7 +774,8 @@ def render(sermon, name, machine=None):
         if f0 is None:
             g = graph.replace("__HEAD__", "").replace("__TAIL__", "") + ";" + base_audio(clip, duration)
             target = base[:-4] + ".partial.mp4"
-            tail = ["-map", "[v]", "-map", "[aout]", "-shortest", *venc, "-c:a", "aac", "-b:a", "192k"]
+            # exactly the planned frames: "-shortest" cut the last one when the sound ended a hair earlier (25 Dec 2026)
+            tail = ["-map", "[v]", "-map", "[aout]", "-t", f"{duration:.6f}", *venc, "-c:a", "aac", "-b:a", "192k"]
         else:
             g = graph.replace("__HEAD__", f"setpts=(N+{f0})/FRAME_RATE/TB,").replace("__TAIL__", ",setpts=PTS-STARTPTS")
             target = part_file(work, name, f0, base=True)[:-4] + ".partial.mp4"
@@ -1045,7 +1065,14 @@ def variants(sermon, name, part=None):
         t_end = f1 / fps_all
         head = f"[0:v]setpts=PTS+{f0 / fps_all:.6f}/TB,split[pa][pb]"
     else:
-        src, dur, t_end, head = base, clip_seconds(base), None, "[0:v]split[pa][pb]"
+        # the length every timed layer is placed by comes from the planned frames, as in a shared render (the file's own
+        # length can differ by a frame, which moved the progress bar, the end card and the loop seam)
+        tr = os.path.join(work, name + ".track.npz")
+        dur = clip_seconds(base)
+        if os.path.exists(tr):
+            z = np.load(tr)
+            dur = int(z["n"]) / float(z["fps"])
+        src, t_end, head = base, None, "[0:v]split[pa][pb]"
     # progress bar between subtitles and logo: faint Linen track, Gilt fill growing with time
     # (the editor 2026-09-25: the hook plays twice, so show that the clip is moving on, not looping)
     bw, bh, bx, by = SAFE["right"] - SAFE["left"], 6, SAFE["left"], 1164

@@ -249,6 +249,13 @@ def text_width(text, font, size):
 special_event, event_line = c.special_event, c.event_line
 
 
+def label_fits(text):
+    """Does the name line fit the bar? Drawn in capitals with 0.09 em between letters; pm_clip.label_size goes down to
+    26 px for a long one (28 Dec 2026: this measured small letters without the spacing, and a label ran off the bar)."""
+    t = (text or "").upper()
+    return text_width(t, "Figtree-SemiBold.ttf", 26) + 0.09 * 26 * len(t) <= 1080 - 2 * (46 + 22) - 2 * 24
+
+
 # ---------- copy QA: every line a viewer reads (headline, context, end card, title, captions) ----------
 # Taken over from the checks the editor's other brands already run on their copy (25 Dec 2026): filler words, slogan
 # shapes, talk about our own process; and two truth checks: words put in quote marks and numbers must be in the clip.
@@ -384,7 +391,9 @@ def check_plan(ph, fmt, ev=None, ctx=False, date=None, heard="", state=None, tes
             bad.append("context: this is a re-broadcast, so its date is not known: no year or month")
         bad += copy_qa({"headline": p["headline"], "end_line": p["end_line"], **({"context": p.get("context") or ""} if ctx else {})},
                        heard, state)
-        if ev and ev["name"].lower() not in p["label"].lower() and "testimony" not in p["label"].lower():
+        # the event leads the label only when it fits with a name behind it; a long one is named in the context line instead
+        if ev and label_fits(ev["name"] + " \u00b7 Pastor E.A. Adeboye") and ev["name"].lower() not in p["label"].lower() \
+                and "testimony" not in p["label"].lower():
             bad.append(f"label: at this special service it must start with the event: \"{ev['name']} · <preacher>\"")
         n = len(ph)
         total = 0.0
@@ -415,8 +424,9 @@ def check_plan(ph, fmt, ev=None, ctx=False, date=None, heard="", state=None, tes
         if testimony and "testimony" not in p["label"].lower():
             bad.append("label: this clip is a member's or guest's testimony, so the label says so before the host's name: "
                        "\"<programme> testimony \u00b7 <preacher>\", e.g. \"NSPPD testimony \u00b7 Pastor Jerry Eze\"")
-        if text_width(p["label"], "Figtree-SemiBold.ttf", 34) > 852:
-            bad.append("label too long")
+        if not label_fits(p["label"]):
+            bad.append("label too long for the screen (it is drawn in capitals): use the preacher's name only, or the event's "
+                       "usual short form, and let the context line name the event in full")
         return bad
     return check
 
