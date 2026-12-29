@@ -8,6 +8,7 @@ fetch() returns False when anything is not as expected, and the caller uses the 
 """
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -70,10 +71,12 @@ def pieces_for(pieces, a, b):
     return pieces[first:got[-1] + 1]
 
 
-def ranges(url, spans, folder, agent, timeout):
+def ranges(url, spans, folder, headers, timeout):
     """Fetch byte spans [(first, one past the last), ...] side by side; returns their bytes joined, in order."""
     os.makedirs(folder, exist_ok=True)
     cfg = os.path.join(folder, "ranges.cfg")
+    asked = "".join(f'header = "{k}: {v}"\n' for k, v in headers.items() if '"' not in str(v))
+    codes = ""
     names = [os.path.join(folder, f"r{i:04d}").replace(os.sep, "/") for i in range(len(spans))]
     for _ in range(3):
         need = [i for i, (x, y) in enumerate(spans) if not os.path.exists(names[i]) or os.path.getsize(names[i]) != y - x]
@@ -82,26 +85,30 @@ def ranges(url, spans, folder, agent, timeout):
         with open(cfg, "w") as f:
             # "next" gives every range its own options: without it one `range` counts for all of them (29 Dec 2026)
             f.write("next\n".join(f'url = "{url}"\nrange = "{spans[i][0]}-{spans[i][1] - 1}"\noutput = "{names[i]}"\n'
-                                  f'user-agent = "{agent}"\nsilent\nlocation\nfail\nremove-on-error\nmax-time = 60\nretry = 2\nretry-delay = 2\n'
+                                  f'{asked}write-out = "%{{http_code}} "\nsilent\nlocation\nfail\nremove-on-error\nmax-time = 60\nretry = 2\nretry-delay = 2\n'
                                   for i in need))
         try:
-            subprocess.run(["curl", "--parallel", "--parallel-max", "6", "-K", cfg], capture_output=True, timeout=timeout)
+            codes = subprocess.run(["curl", "--parallel", "--parallel-max", "6", "-K", cfg], capture_output=True, text=True, timeout=timeout).stdout
         except subprocess.TimeoutExpired:
             pass
     if any(not os.path.exists(n) or os.path.getsize(n) != y - x for n, (x, y) in zip(names, spans)):
-        raise ValueError(f"{sum(not os.path.exists(n) for n in names)} of {len(names)} ranges didn't arrive ({os.path.basename(folder)})")
+        raise ValueError(f"{sum(not os.path.exists(n) for n in names)} of {len(names)} ranges didn't arrive ({os.path.basename(folder)}, {' '.join(sorted(set(codes.split()))) or 'no answer'})")
     return b"".join(open(n, "rb").read() for n in names)
 
 
 def stream(fm, a, b, folder):
     """One stream's stretch as a plain mp4 on disk; returns (file, the second of the video it starts at)."""
-    agent = (fm.get("http_headers") or {}).get("User-Agent") or "Mozilla/5.0"
+    # what yt-dlp gives its own downloader for this address (its cookies too, when it names any)
+    headers = dict(fm.get("http_headers") or {"User-Agent": "Mozilla/5.0"})
+    jar = [x.split(";")[0].strip() for x in re.split(r";\s*(?=[^;=]+=[^;]*;\s*Domain)", fm.get("cookies") or "") if "=" in x]
+    if jar:
+        headers["Cookie"] = "; ".join(jar)
     size = int(fm.get("filesize") or 0)
-    head = ranges(fm["url"], [(0, min(HEAD, size) if size else HEAD)], os.path.join(folder, "head"), agent, 60)
+    head = ranges(fm["url"], [(0, min(HEAD, size) if size else HEAD)], os.path.join(folder, "head"), headers, 60)
     before, pieces = index(head)
     mine = pieces_for(pieces, a, b)
     lo, hi = mine[0][0], mine[-1][1]
-    body = ranges(fm["url"], [(x, min(hi, x + CHUNK)) for x in range(lo, hi, CHUNK)], os.path.join(folder, "body"), agent, 150)
+    body = ranges(fm["url"], [(x, min(hi, x + CHUNK)) for x in range(lo, hi, CHUNK)], os.path.join(folder, "body"), headers, 150)
     if any(body[x - lo + 4:x - lo + 8] not in (b"moof", b"styp", b"emsg", b"prft") for x, _, _, _ in mine):
         raise ValueError("the bytes are not where the index says")
     raw, plain = os.path.join(folder, "raw.mp4"), os.path.join(folder, "plain.mp4")
@@ -121,8 +128,8 @@ def fetch(vid, a, b, out, fmt):
         if rc != 0:
             raise ValueError("no addresses")
         fms = json.loads(o).get("requested_formats") or []
-        if len(fms) != 2 or any(f.get("ext") not in ("mp4", "m4a") or not str(f.get("protocol", "")).startswith("http") for f in fms):
-            raise ValueError("not a plain mp4 + m4a pair")
+        if len(fms) != 2 or any(f.get("ext") not in ("mp4", "m4a") or f.get("protocol") != "https" for f in fms):
+            raise ValueError("not a plain mp4 + m4a pair: " + " ".join(f"{f.get('format_id')}/{f.get('ext')}/{f.get('protocol')}" for f in fms))
         fms.sort(key=lambda f: f.get("vcodec") == "none")
         cmd = ["ffmpeg", "-y", "-v", "error"]
         for k, fm in enumerate(fms):

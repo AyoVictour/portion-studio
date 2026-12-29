@@ -768,20 +768,22 @@ def render(sermon, name, machine=None):
     base = os.path.join(work, name + "_base.mp4")          # everything but logo + progress bar, near-lossless
     log = open(os.path.join(work, name + ".pm.ffmpeg.log"), "w")
 
-    def encoder(f0=None):
+    def encoder(f0=None, count=None):
         """ffmpeg for the whole clip (with its sound), or for the piece that starts at frame f0 (picture only: its
         frames are stamped with their real time in the clip, so every filter draws what the whole render would)."""
         if f0 is None:
             g = graph.replace("__HEAD__", "").replace("__TAIL__", "") + ";" + base_audio(clip, duration)
             target = base[:-4] + ".partial.mp4"
             # exactly the planned frames: "-shortest" cut the last one when the sound ended a hair earlier (25 Dec 2026)
-            tail = ["-map", "[v]", "-map", "[aout]", "-t", f"{duration:.6f}", *venc, "-c:a", "aac", "-b:a", "192k"]
+            tail = ["-map", "[v]", "-map", "[aout]", "-t", f"{duration:.6f}", "-frames:v", str(a["n"]), *venc, "-c:a", "aac", "-b:a", "192k"]
         else:
             g = graph.replace("__HEAD__", f"setpts=round((N+{f0})/FRAME_RATE/TB),").replace("__TAIL__", ",setpts=PTS-STARTPTS")
             # round(): setpts drops the decimals, and 409.9999 became frame 409: a subtitle came one frame late and a
             # piece could end one frame long (found by the silent proof, 29 Dec 2026)
             target = part_file(work, name, f0, base=True)[:-4] + ".partial.mp4"
-            tail = ["-map", "[v]", "-an", *venc]
+            # the frame count is fixed: an overlay runs on to the end of its longest layer, so a first piece shorter than
+            # the 4 s hook bar came out one frame long and the rest of the clip was one frame late (29 Dec 2026)
+            tail = ["-map", "[v]", "-an", "-frames:v", str(count), *venc]
         cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *inputs, "-filter_complex", g, *tail,
                "-movflags", "+faststart", os.path.abspath(target)]
         return subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=log, cwd=work), target
@@ -890,7 +892,7 @@ def render(sermon, name, machine=None):
 
     def run(f0, f1, pos, enc_f0):
         """Frames f0..f1 through one encoder; `pos` = the next source frame the reader will give. Returns the file."""
-        proc, target = encoder(enc_f0)
+        proc, target = encoder(enc_f0, f1 - f0)
         while pos < f0:                                  # frames of other pieces: decoded and dropped, never drawn
             cap.grab()
             if split:
@@ -1065,15 +1067,17 @@ def variants(sermon, name, part=None):
         f0, f1, n_all, fps_all = part
         src, dur = part_file(work, name, f0, base=True), n_all / fps_all
         t_end = f1 / fps_all
+        count = f1 - f0
         head = f"[0:v]setpts=round(PTS+{f0 / fps_all:.9f}/TB),split[pa][pb]"
     else:
         # the length every timed layer is placed by comes from the planned frames, as in a shared render (the file's own
         # length can differ by a frame, which moved the progress bar, the end card and the loop seam)
         tr = os.path.join(work, name + ".track.npz")
-        dur = clip_seconds(base)
+        dur, count = clip_seconds(base), None
         if os.path.exists(tr):
             z = np.load(tr)
-            dur = int(z["n"]) / float(z["fps"])
+            count = int(z["n"])
+            dur = count / float(z["fps"])
         src, t_end, head = base, None, "[0:v]split[pa][pb]"
     # progress bar between subtitles and logo: faint Linen track, Gilt fill growing with time
     # (the editor 2026-09-25: the hook plays twice, so show that the clip is moving on, not looping)
@@ -1132,7 +1136,7 @@ def variants(sermon, name, part=None):
         top = "bl"
     graph += f";[{top}]format=yuv420p{',setpts=PTS-STARTPTS' if part else ''}[o]"
     r = pl.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", os.path.abspath(src), "-loop", "1",
-                "-i", os.path.abspath(bug), *extra, "-filter_complex", graph, "-map", "[o]", *audio[:2], "-c:v", "libx264",
+                "-i", os.path.abspath(bug), *extra, "-filter_complex", graph, "-map", "[o]", *audio[:2], *(["-frames:v", str(count)] if count else []), "-c:v", "libx264",
                 "-preset", "medium", "-crf", "18", "-profile:v", "high", *audio[2:], "-movflags", "+faststart",
                 os.path.abspath(out)])
     if part:
@@ -1176,6 +1180,10 @@ def join(sermon, name):
     gone = [f for f in files if not os.path.exists(f)]
     if gone:
         sys.exit(f"{len(gone)} of {len(parts)} pieces are missing (first: {os.path.basename(gone[0])})")
+    for f, (f0, f1) in zip(files, parts):
+        got = pl.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=nb_frames", "-of", "csv=p=0", f]).stdout.strip()
+        if got.strip(",") != str(f1 - f0):
+            sys.exit(f"piece {f0} has {got} frames, not {f1 - f0}")
     lst = os.path.join(work, "parts", name + ".txt")
     open(lst, "w", encoding="utf-8").write("".join("file '" + os.path.abspath(f).replace("\\", "/") + "'\n" for f in files))
     snd = os.path.join(work, name + "_base_audio.mp4")
